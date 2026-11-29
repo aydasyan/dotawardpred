@@ -29,13 +29,14 @@ from .loader import MatchEvents
 FEATURE_COLS: List[str] = [
     "game_time", "is_night",
     "networth_advantage", "xp_advantage",
-    "last_x", "last_y", "time_unseen",
+    "last_x", "last_y", "last_cell", "last_row", "last_col",
+    "time_unseen", "vx_15s", "vy_15s",
     "dist_roshan", "dist_tormentor",
     "dist_nearest_ally_tower", "dist_nearest_enemy_tower",
     "local_deaths_60s", "local_buildings_60s", "local_min_death_dist",
     "deaths_60s_global",
     "obs_bought_60s", "obs_bought_120s", "time_since_obs_buy",
-    "slot", "team", "hero_id",
+    "team", "hero_id",
 ]
 
 # Признаки из combatlog покупок врага: доступны в реплее, но отсутствуют в live
@@ -277,23 +278,39 @@ def build_snapshots(match: MatchEvents,
     radiant_frames = [slot_frames[s] for s in range(5)]
     dire_frames = [slot_frames[s] for s in range(5, 10)]
 
-    # --- last known position / time_unseen / hero ---------------------------------
+    # --- last known position / time_unseen / hero / velocity -----------------------
     last_x = np.full(n, np.nan)
     last_y = np.full(n, np.nan)
     t_seen = np.full(n, np.nan)
     hero_id = np.full(n, -1.0)
+    vx = np.full(n, np.nan)
+    vy = np.full(n, np.nan)
     for slot in np.unique(obs_slot):
         idx = np.flatnonzero(obs_slot == slot)
         frame = slot_frames[int(slot)]
         lx, ly, tl = _last_known(frame, obs_t[idx])
         last_x[idx], last_y[idx], t_seen[idx] = lx, ly, tl
-        if frame is not None and "hero_id" in frame.columns and len(frame):
+        if frame is not None and len(frame):
             # hero_id строго на последний видимый срез <= T, а не последний в файле
             stream_t = frame["time"].to_numpy(np.float64)
+            stream_x = frame["x"].to_numpy(np.float64)
+            stream_y = frame["y"].to_numpy(np.float64)
             pos = np.searchsorted(stream_t, obs_t[idx], side="right") - 1
             ok = pos >= 0
-            hero_vals = frame["hero_id"].to_numpy(np.float64)
-            hero_id[idx] = np.where(ok, hero_vals[np.clip(pos, 0, None)], -1.0)
+            pc = np.clip(pos, 0, None)
+            if "hero_id" in frame.columns:
+                hero_vals = frame["hero_id"].to_numpy(np.float64)
+                hero_id[idx] = np.where(ok, hero_vals[pc], -1.0)
+            # вектор движения за velocity_window секунд видимого потока:
+            # (позиция на T) - (позиция на T-window), делённое на реальный dt
+            back = np.searchsorted(stream_t, obs_t[idx] - cfg.velocity_window,
+                                   side="right") - 1
+            bc = np.clip(back, 0, None)   # back<0 → от самого раннего видимого среза
+            dt = stream_t[pc] - stream_t[bc]
+            moving = ok & (dt > 0)
+            safe_dt = np.where(dt > 0, dt, 1.0)   # деление только где moving
+            vx[idx] = np.where(moving, (stream_x[pc] - stream_x[bc]) / safe_dt, np.nan)
+            vy[idx] = np.where(moving, (stream_y[pc] - stream_y[bc]) / safe_dt, np.nan)
     unseen = obs_t - t_seen
     time_unseen = np.where(np.isnan(unseen), cfg.max_time_unseen,
                            np.clip(unseen, 0.0, cfg.max_time_unseen))
@@ -387,6 +404,15 @@ def build_snapshots(match: MatchEvents,
         since_buy[idx] = np.where(has, times - pt[np.clip(hi - 1, 0, None)], -1.0)
 
     # --- сборка ---------------------------------------------------------------------
+    # клетка/строка/столбец последней видимой позиции (маркер -1 — позиция неизвестна)
+    known = np.isfinite(last_x) & np.isfinite(last_y)
+    last_cell = np.full(n, -1, dtype=np.int16)
+    if known.any():
+        last_cell[known] = xy_to_cell(last_x[known], last_y[known], cfg).astype(np.int16)
+    cell_n = int(cfg.n_cells)
+    last_row = np.where(known, last_cell // cell_n, -1).astype(np.int16)
+    last_col = np.where(known, last_cell % cell_n, -1).astype(np.int16)
+
     out = pd.DataFrame({
         "match_id": match.match_id,
         "game_time": obs_t,
@@ -395,7 +421,12 @@ def build_snapshots(match: MatchEvents,
         "xp_advantage": xp_adv,
         "last_x": _nan_to_marker(last_x),
         "last_y": _nan_to_marker(last_y),
+        "last_cell": last_cell,
+        "last_row": last_row,
+        "last_col": last_col,
         "time_unseen": time_unseen.astype(np.float32),
+        "vx_15s": _nan_to_marker(vx),
+        "vy_15s": _nan_to_marker(vy),
         "dist_roshan": dist_roshan,
         "dist_tormentor": dist_tormentor,
         "dist_nearest_ally_tower": dist_ally.astype(np.float32),
@@ -407,7 +438,6 @@ def build_snapshots(match: MatchEvents,
         "obs_bought_60s": bought60.astype(np.int8),
         "obs_bought_120s": bought120.astype(np.int8),
         "time_since_obs_buy": since_buy.astype(np.float32),
-        "slot": obs_slot.astype(np.int8),
         "team": support_team,
         "hero_id": hero_id.astype(np.int16),
     })

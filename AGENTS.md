@@ -12,13 +12,15 @@ DotaWardPrediction — учебный ML-пайплайн на Python для п�
 
 - `wardpred/config.py` — неизменяемый dataclass `WardConfig` и `DEFAULT_CONFIG`: размеры окон, сетка карты, нормализация координат, предметы вардов, фазы дня/ночи, landmarks и позиции башен. Здесь также перечислены поддерживаемые типы combatlog-событий.
 - `wardpred/loader.py` — потоково читает один JSONL-файл матча в `MatchEvents`: пять pandas DataFrame (`intervals`, `purchases`, `deaths`, `obs`, `buildings`). `match_id` равен имени файла без расширения. Используется `orjson`, а при его отсутствии — стандартный `json`.
-- `wardpred/gem_loader.py` — адаптер gem-dota: `.dem` (через `gem.parse`, медленно) или `.json` (кэш `gem.to_json`) в MatchEvents. Колонка `visible` заполняется authoritative-видимостью реплея (`gem.hero_visibility_at`). Один матч раскрывается в ДВА MatchEvents (по перспективе каждой команды) с ОДИНАКОВЫМ `match_id` — это обязательное условие корректного группового разбиения. Координаты gem (0..32768) переводятся в world units вычитанием 16384 (`GEM_COORD_OFFSET`). Импорт `gem` локальный — пакет опционален для JSONL-пути.
-- `wardpred/features.py` — строит снимки признаков: `build_snapshots` (для произвольных `(time, slot)` без привязки к `obs`, подходит для inference) и `build_match_features` (по одному снимку на каждое дедуплицированное `obs`-событие). Содержит `FEATURE_COLS` (21 признак), `REPLAY_ONLY_FEATURES` (покупки врага), преобразование `xy_to_cell`, rolling-окна и last-known-позиции. Итоговый DataFrame `build_match_features` имеет порядок колонок `FEATURE_COLS + ["cell", "ward_x", "ward_y", "match_id"]`.
+- `wardpred/gem_loader.py` — адаптер gem-dota: `.dem` (через `gem.parse`, медленно) или кэш `.json`/`.json.gz` (`gem.to_json`, gzip ~30x) в MatchEvents. Колонка `visible` заполняется authoritative-видимостью реплея (`gem.hero_visibility_at`). Один матч раскрывается в ДВА MatchEvents (по перспективе каждой команды) с ОДИНАКОВЫМ `match_id` — это обязательное условие корректного группового разбиения. Координаты gem (0..32768) переводятся в world units вычитанием 16384 (`GEM_COORD_OFFSET`). Импорт `gem` локальный — пакет опционален для JSONL-пути.
+- `wardpred/features.py` — строит снимки признаков: `build_snapshots` (для произвольных `(time, slot)` без привязки к `obs`, подходит для inference) и `build_match_features` (по одному снимку на каждое дедуплицированное `obs`-событие). Содержит `FEATURE_COLS` (24 признака, включая `last_cell`/`last_row`/`last_col` и вектор движения `vx_15s`/`vy_15s`; шумный `slot` убран), `REPLAY_ONLY_FEATURES` (покупки врага), преобразование `xy_to_cell`, rolling-окна и last-known-позиции. Итоговый DataFrame `build_match_features` имеет порядок колонок `FEATURE_COLS + ["cell", "ward_x", "ward_y", "match_id"]`.
 - `wardpred/model.py` — обучение CatBoost (в т.ч. режим `live_only=True` без replay-only признаков), балансировка классов, кастомная `TopKAccuracy`, сохранение метаданных и функции `predict_heatmap` / `proba_to_heatmap` / `evaluate_quality` (Top-K против baselines на том же сплите, включая разбивку по фазам `early`/`mid`/`late`; результаты пишутся в мету).
 - `wardpred/__init__.py` — публично экспортирует конфигурацию, загрузчики, построение признаков (`build_match_features`, `build_snapshots`), `FEATURE_COLS` и `REPLAY_ONLY_FEATURES`; функции модели импортируются из `wardpred.model`.
-- `train.py` — CLI обучения: расширяет glob-пути, параллельно или последовательно собирает признаки по файлам (`.jsonl`, `.dem`, `.json`), объединяет их, обучает модель (поддерживает `--live-only`) и сохраняет артефакты.
+- `train.py` — CLI обучения: расширяет glob-пути, параллельно или последовательно собирает признаки по файлам (`.jsonl`, `.dem`, `.json`, `.json.gz`), объединяет их, обучает модель (поддерживает `--live-only`) и сохраняет артефакты.
 - `predict.py` — CLI inference: строит снэпшот для заданных `--time` и `--slot` через `build_snapshots`, выводит Top-K клеток и ASCII-тепловую карту 8×8 (опционально `--json-out`).
-- `collect_dataset.py` — CLI сбора датасета: OpenDota API (`/api/proMatches` или `/api/parsedMatches`) → `gem.fetch_replay` → `.json` кэш (по умолчанию удаляет `.dem` после кэширования).
+- `collect_dataset.py` — CLI сбора датасета: OpenDota API (`/api/proMatches` или `/api/parsedMatches`) → `gem.fetch_replay` → `.json.gz` кэш (по умолчанию удаляет `.dem` после кэширования).
+- `experiments.py` — A/B-матрица качества: веса классов × loss × границы карты (±6800/±8200); кэширует собранные признаки в `data/features_*.pkl` (pickle, без новых зависимостей).
+- `analyze_errors.py` — post-hoc разбор ошибок на валидации: near-miss по Чебышёву, ошибки по фазам и `time_unseen`, топ пар «истина → предсказание».
 - `tests/test_smoke.py` — синтетический сквозной тест JSONL → загрузка → признаки, без обучения CatBoost.
 - `tests/test_model.py` — синтетический тест весов классов, обучения, предсказания и тепловой карты.
 - `requirements.txt` — единственный файл зависимостей и основной конфигурационный файл окружения.
@@ -38,11 +40,11 @@ python -m pip install -r requirements.txt
 
 Заявлены минимальные, но не фиксированные версии: NumPy 1.24+, pandas 2.0+, SciPy 1.10+, scikit-learn 1.3+, CatBoost 1.2+, orjson 3.9+, gem-dota 0.14+ (опционально, только для пути через реплеи). Версия Python в requirements не закреплена.
 
-Обучение по одному или нескольким файлам/glob-шаблонам (`.jsonl`, `.dem`, `.json`):
+Обучение по одному или нескольким файлам/glob-шаблонам (`.jsonl`, `.dem`, `.json`, `.json.gz`):
 
 ```bash
 .venv\Scripts\python.exe train.py data\*.jsonl --workers 4
-.venv\Scripts\python.exe train.py replays\*.json --workers 4
+.venv\Scripts\python.exe train.py replays\*.json.gz --workers 4
 .venv\Scripts\python.exe train.py data\matches\*.jsonl --model-out ward_model.cbm --meta-out ward_model_meta.json
 ```
 
@@ -72,7 +74,7 @@ python -m pip install -r requirements.txt
 
 `xy_to_cell` использует row-major индексацию `0..63`: строка растёт по Y снизу вверх, колонка — по X слева направо; координаты за границами обрезаются к крайней ячейке. Целевые `obs` дедуплицируются по слоту, близкому времени и координатам в `features.py`.
 
-В модели `slot`, `team`, `hero_id` — категориальные признаки. Разбиение train/validation выполняется только по `match_id` через `GroupShuffleSplit`, по умолчанию 20% матчей в validation. Используются `MultiClassOneVsAll`, sqrt-балансировка весов с ограничением и ранняя остановка. Классы, отсутствующие в train, удаляются из validation с предупреждением; при inference `model.classes_` необходим для правильного восстановления полной сетки 8×8. Тепловая карта сглаживается и нормализуется к сумме 1, если в ней есть ненулевая масса.
+В модели `team`, `hero_id`, `last_cell` — категориальные признаки. Разбиение train/validation выполняется только по `match_id` через `GroupShuffleSplit`, по умолчанию 20% матчей в validation. Используются `MultiClassOneVsAll`, sqrt-балансировка весов с ограничением и ранняя остановка. Классы, отсутствующие в train, удаляются из validation с предупреждением; при inference `model.classes_` необходим для правильного восстановления полной сетки 8×8. Тепловая карта сглаживается и нормализуется к сумме 1, если в ней есть ненулевая масса.
 
 ## Главный инвариант: отсутствие утечек
 

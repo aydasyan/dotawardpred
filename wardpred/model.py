@@ -32,8 +32,10 @@ GAME_PHASES: Tuple[Tuple[str, float, float], ...] = (
     ("late", 1500.0, float("inf")),    # 25+ мин
 )
 
-# hero_id — ключевая категория: у каждого героя свой стайл вардинга
-CAT_FEATURES = ["slot", "team", "hero_id"]
+# hero_id — у каждого героя свой стайл вардинга; last_cell — явная пространственная
+# категория (клетка последней видимой позиции), деревьям проще, чем сплиты по x/y.
+# slot убран: шумный прокси команды, переобучение на ~3k снимков (см. README, замеры).
+CAT_FEATURES = ["team", "hero_id", "last_cell"]
 
 BASE_PARAMS = dict(
     loss_function="MultiClassOneVsAll",
@@ -182,7 +184,7 @@ def _subset_metrics(top_labels: np.ndarray, yt: np.ndarray,
 def evaluate_quality(model: CatBoostClassifier, df: pd.DataFrame,
                      target_col: str = "cell", group_col: str = "match_id",
                      val_fraction: float = 0.2, seed: int = 2026,
-                     ks: Tuple[int, ...] = (1, 3)) -> dict:
+                     ks: Tuple[int, ...] = (1, 3), cfg=None) -> dict:
     """Top-K accuracy на отложенных матчах + простые baselines (тот же сплит).
 
     Сплит повторяет train_ward_classifier (те же seed/val_fraction), поэтому
@@ -194,6 +196,8 @@ def evaluate_quality(model: CatBoostClassifier, df: pd.DataFrame,
         считается только по снэпшотам с известной позицией).
     """
     from .config import DEFAULT_CONFIG
+    if cfg is None:
+        cfg = DEFAULT_CONFIG
 
     model_features = getattr(model, "feature_names_", None)
     if model_features:
@@ -235,7 +239,7 @@ def evaluate_quality(model: CatBoostClassifier, df: pd.DataFrame,
     lx = val_rows["last_x"].to_numpy(np.float64)
     ly = val_rows["last_y"].to_numpy(np.float64)
     metrics: Dict[str, object] = _subset_metrics(
-        top_labels, yt, freq_order, ks, k_max, lx, ly, DEFAULT_CONFIG)
+        top_labels, yt, freq_order, ks, k_max, lx, ly, cfg)
 
     if "game_time" in val_rows.columns:
         gt = val_rows["game_time"].to_numpy(np.float64)
@@ -245,7 +249,7 @@ def evaluate_quality(model: CatBoostClassifier, df: pd.DataFrame,
             if mask.any():
                 by_phase[phase_name] = _subset_metrics(
                     top_labels[mask], yt[mask], freq_order, ks, k_max,
-                    lx[mask], ly[mask], DEFAULT_CONFIG)
+                    lx[mask], ly[mask], cfg)
         if by_phase:
             metrics["by_phase"] = by_phase
 

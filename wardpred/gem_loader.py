@@ -58,15 +58,20 @@ def _cfg_tower_name(gem_name: str) -> str:
 
 
 def load_match_gem(path, cfg: WardConfig = DEFAULT_CONFIG) -> List[MatchEvents]:
-    """Загрузить .dem (парсинг) или .json (кэш gem.to_json) -> список перспектив."""
+    """Загрузить .dem (парсинг) или кэш .json/.json.gz (gem.to_json) -> перспективы."""
     import gem  # локальный импорт: gem нужен только этому пути загрузки
 
     path = Path(path)
     if path.suffix.lower() == ".dem":
         match = gem.parse(str(path))
+    elif path.name.lower().endswith(".json.gz"):
+        import gzip
+        import json
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            match = gem.from_dict(json.load(fh))
     else:
         match = gem.load_json(str(path))
-    match_id = str(getattr(match, "match_id", None) or path.stem)
+    match_id = str(getattr(match, "match_id", None) or path.stem.replace(".json", ""))
     return match_to_events(match, match_id, cfg)
 
 

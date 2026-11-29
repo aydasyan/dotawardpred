@@ -138,6 +138,54 @@ def test_hero_id_at_snapshot_time():
         assert int(df.iloc[0]["hero_id"]) == 7
 
 
+def test_spatial_features():
+    """last_cell/row/col и вектор движения считаются по видимому потоку <= T."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "match3.jsonl"
+        # герой движется строго вправо: (300,300) в t=100 -> (1300, 300) в t=200
+        # (координаты > 200, чтобы эвристика загрузчика не приняла их за сетку 0..127)
+        rows = [
+            {"type": "interval", "time": 100.0, "slot": 7, "x": 300.0, "y": 300.0,
+             "hero_id": 7, "gold": 0, "xp": 0, "net_worth": 0},
+            {"type": "interval", "time": 200.0, "slot": 7, "x": 1300.0, "y": 300.0,
+             "hero_id": 7, "gold": 0, "xp": 0, "net_worth": 0},
+            {"type": "obs", "time": 200.0, "slot": 7, "x": 1300.0, "y": 300.0},
+        ]
+        with open(path, "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row) + "\n")
+        df = build_match_features(load_match(path))
+        row = df.iloc[0]
+        cfg = DEFAULT_CONFIG
+        expected_cell = int(xy_to_cell(np.array([1300.0]), np.array([300.0]), cfg)[0])
+        assert int(row["last_cell"]) == expected_cell
+        assert int(row["last_row"]) == expected_cell // cfg.n_cells
+        assert int(row["last_col"]) == expected_cell % cfg.n_cells
+        # скорость: (1000-0)/(200-100) = 10 ед/с по X, 0 по Y
+        assert abs(float(row["vx_15s"]) - 10.0) < 1e-3
+        assert abs(float(row["vy_15s"])) < 1e-6
+
+
+def test_spatial_features_unknown_position():
+    """Без видимых срезов: маркеры -1 и нулевая скорость, без NaN."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "match4.jsonl"
+        rows = [
+            {"type": "interval", "time": 100.0, "slot": 0, "x": 0.0, "y": 0.0,
+             "hero_id": 1, "gold": 0, "xp": 0, "net_worth": 0, "visible": False},
+            {"type": "obs", "time": 200.0, "slot": 7, "x": 100.0, "y": 100.0},
+        ]
+        with open(path, "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row) + "\n")
+        df = build_match_features(load_match(path))
+        row = df.iloc[0]
+        assert int(row["last_cell"]) == -1
+        assert int(row["last_row"]) == -1 and int(row["last_col"]) == -1
+        assert float(row["vx_15s"]) == -1.0 and float(row["vy_15s"]) == -1.0
+        assert not df[[*FEATURE_COLS]].isna().any().any()
+
+
 def test_build_snapshots_without_obs():
     """Inference-снэпшот в произвольный момент T работает без obs и совпадает с обучением."""
     match = test_loader_normalizes_and_dedups()
@@ -163,6 +211,8 @@ if __name__ == "__main__":
     test_cell_mapping()
     test_local_window_boundary()
     test_hero_id_at_snapshot_time()
+    test_spatial_features()
+    test_spatial_features_unknown_position()
     test_build_snapshots_without_obs()
     df = test_features_snapshot()
     print("SMOKE OK:", len(df), "снэпшотов,", df['cell'].nunique(), "клеток")

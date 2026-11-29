@@ -3,7 +3,7 @@
 Входные файлы:
   * .jsonl — логи в стиле OpenDota/Clarity (loader.load_match);
   * .dem   — сырой реплей Source 2, парсится через gem-dota (медленно);
-  * .json  — кэш gem.to_json, мгновенная загрузка (gem-dota).
+  * .json / .json.gz — кэш gem.to_json, загрузка за ~30 с (gem-dota).
 
 Пути .dem/.json дают честный туман войны (authoritative-видимость из реплея)
 и раскрываются в две перспективы на матч — см. wardpred/gem_loader.py.
@@ -30,7 +30,8 @@ from wardpred.model import evaluate_quality, save_meta, train_ward_classifier
 
 def _load_any(path, cfg) -> list:
     """Один файл -> один или несколько MatchEvents (gem-путь даёт 2 перспективы)."""
-    if Path(path).suffix.lower() in (".dem", ".json"):
+    name = Path(path).name.lower()
+    if Path(path).suffix.lower() in (".dem", ".json") or name.endswith(".json.gz"):
         from wardpred.gem_loader import load_match_gem  # gem нужен только здесь
         return load_match_gem(path, cfg)
     return [load_match(path, cfg)]

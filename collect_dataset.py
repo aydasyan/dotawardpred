@@ -91,14 +91,16 @@ def _parse_shard(spec: str) -> Tuple[int, int]:
     return idx, total
 
 
-def process_match(match_id: int, out_dir_str: str, keep_dem: bool = False) -> Tuple[int, bool, str]:
+def process_match(match_id: int, out_dir_str: str, keep_dem: bool = False,
+                  compress: bool = True) -> Tuple[int, bool, str]:
     """Скачать, распарсить и закэшировать один матч. Возвращает (id, ok, status_line)."""
     import gem  # локальный импорт: gem нужен только при фактическом запуске
 
     out_dir = Path(out_dir_str)
-    cache_path = out_dir / f"{match_id}.json"
-    if cache_path.exists():
-        return match_id, True, f"[cached] {match_id}: уже есть {cache_path.name}"
+    cache_path = out_dir / f"{match_id}.json.gz" if compress else out_dir / f"{match_id}.json"
+    if cache_path.exists() or (out_dir / f"{match_id}.json").exists() \
+            or (out_dir / f"{match_id}.json.gz").exists():
+        return match_id, True, f"[cached] {match_id}: уже есть кэш"
 
     dem_path = out_dir / f"{match_id}.dem"
     t0 = time.monotonic()
@@ -111,9 +113,13 @@ def process_match(match_id: int, out_dir_str: str, keep_dem: bool = False) -> Tu
             return match_id, False, f"[skip]   {match_id}: реплей не скачался"
 
         match = gem.parse(str(dem_path))
-        tmp_path = cache_path.with_suffix(".json.tmp")
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(gem.to_json(match))
+        tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
+        raw = gem.to_json(match)
+        if compress:
+            import gzip
+            tmp_path.write_bytes(gzip.compress(raw.encode("utf-8"), compresslevel=6))
+        else:
+            tmp_path.write_text(raw, encoding="utf-8")
         tmp_path.replace(cache_path)
 
         if not keep_dem and dem_path.exists():
@@ -154,7 +160,9 @@ def main() -> int:
     parser.add_argument("--delay", type=float, default=1.0,
                         help="пауза между запуском задач в секундах (по умолчанию: 1.0)")
     parser.add_argument("--keep-dem", action="store_true",
-                        help="не удалять сырой .dem после создания .json кэша")
+                        help="не удалять сырой .dem после создания кэша")
+    parser.add_argument("--no-compress", action="store_true",
+                        help="писать plain .json вместо .json.gz (~30x больше)")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -194,7 +202,7 @@ def main() -> int:
         with ProcessPoolExecutor(max_workers=args.workers) as pool:
             futures = []
             for i, mid in enumerate(match_ids):
-                futures.append(pool.submit(process_match, mid, str(out_dir), args.keep_dem))
+                futures.append(pool.submit(process_match, mid, str(out_dir), args.keep_dem, not args.no_compress))
                 # Небольшой сдвиг старта первых воркеров, чтобы не бить одновременно в API
                 if i < args.workers and args.delay > 0:
                     time.sleep(args.delay)
@@ -207,7 +215,7 @@ def main() -> int:
                 print(f"[{done}/{total_n} | ok={ok} | {elapsed:.1f}м] {msg}", flush=True)
     else:
         for i, mid in enumerate(match_ids):
-            _mid, success, msg = process_match(mid, str(out_dir), args.keep_dem)
+            _mid, success, msg = process_match(mid, str(out_dir), args.keep_dem, not args.no_compress)
             done += 1
             if success:
                 ok += 1

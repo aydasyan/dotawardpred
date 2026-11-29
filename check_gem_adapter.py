@@ -12,7 +12,7 @@ from wardpred import FEATURE_COLS
 from wardpred.features import build_match_features
 from wardpred.gem_loader import load_match_gem
 
-matches = load_match_gem("replays/9097129353.json")
+matches = load_match_gem("replays/9097129353.json.gz")
 print("перспектив:", len(matches))
 for m in matches:
     print(f"  match_id={m.match_id} intervals={len(m.intervals)} obs={len(m.obs)} "

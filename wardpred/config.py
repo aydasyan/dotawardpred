@@ -15,13 +15,16 @@ class WardConfig:
     long_window_seconds: float = 120.0    # расширенное окно (покупки вардов)
     local_radius: float = 1500.0          # радиус «локальной активности», world units
     max_time_unseen: float = 600.0        # ограничение сверху для time_unseen
+    velocity_window: float = 15.0         # окно оценки вектора движения (vx, vy), сек
 
-    # --- целевая сетка 8x8 (world units, играбельная зона) ---------------------
+    # --- целевая сетка 8x8 (world units) ----------------------------------------
+    # ±8200 по A/B на 144 матчах patch 7.4x: Top-1 0.194 против 0.168 на ±6800 —
+    # реальные варды доходят до ±8157 и раньше схлопывались в крайние клетки
     n_cells: int = 8
-    map_min_x: float = -6800.0
-    map_max_x: float = 6800.0
-    map_min_y: float = -6800.0
-    map_max_y: float = 6800.0
+    map_min_x: float = -8200.0
+    map_max_x: float = 8200.0
+    map_min_y: float = -8200.0
+    map_max_y: float = 8200.0
 
     # --- нормализация координат парсера ----------------------------------------
     # если |coord| <= 200 — считаем, что это сетка 0..127, и переводим в world units

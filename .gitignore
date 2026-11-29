@@ -18,3 +18,6 @@ replays/
 *.cbm
 ward_model_meta.json
 ward_model*_meta.json
+
+# Кэши собранных признаков (experiments.py)
+data/

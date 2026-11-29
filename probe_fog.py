@@ -19,7 +19,7 @@ import os
 import gem
 
 REPLAY = "replays/9097129353.dem"
-CACHE = "replays/9097129353.json"
+CACHE = "replays/9097129353.json.gz"
 
 if os.path.exists(CACHE):
     match = gem.load_json(CACHE)
