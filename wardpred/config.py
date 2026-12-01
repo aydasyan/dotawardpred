@@ -11,11 +11,13 @@ from typing import Dict, Tuple
 @dataclass(frozen=True)
 class WardConfig:
     # --- скользящие окна ------------------------------------------------------
-    window_seconds: float = 60.0          # основное окно Δt
+    window_seconds: float = 60.0          # основное короткое окно Δt
     long_window_seconds: float = 120.0    # расширенное окно (покупки вардов)
+    context_window_seconds: float = 420.0 # контекстное окно 7 минут (жизнь obs = 6 мин)
     local_radius: float = 1500.0          # радиус «локальной активности», world units
     max_time_unseen: float = 600.0        # ограничение сверху для time_unseen
     velocity_window: float = 15.0         # окно оценки вектора движения (vx, vy), сек
+    proj_max_seconds: float = 15.0        # горизонт линейной экстраполяции позиции, сек
 
     # --- целевая сетка 8x8 (world units) ----------------------------------------
     # ±8200 по A/B на 144 матчах patch 7.4x: Top-1 0.194 против 0.168 на ±6800 —
