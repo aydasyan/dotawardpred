@@ -16,8 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardpred.config import DEFAULT_CONFIG
 from wardpred.features import REPLAY_ONLY_FEATURES, xy_to_cell
 from wardpred.model import (TopKAccuracy, build_class_weights, evaluate_quality,
-                            predict_heatmap, proba_to_heatmap,
-                            train_ward_classifier)
+                            load_model, predict_heatmap, proba_to_heatmap,
+                            save_meta, train_ward_classifier)
 
 
 def _synthetic_dataset(n_matches: int = 4, n_wards_per_match: int = 60,
@@ -37,6 +37,7 @@ def _synthetic_dataset(n_matches: int = 4, n_wards_per_match: int = 60,
         # вард тянется к последней позиции саппорта ночью — проверяемая зависимость
         ward_x = np.clip(last_x + rng.normal(0, 1500, n) + 800 * night, -6800, 6800)
         ward_y = np.clip(last_y + rng.normal(0, 1500, n) - 800 * night, -6800, 6800)
+        last_cell = xy_to_cell(last_x, last_y, DEFAULT_CONFIG).astype(np.int16)
         frames.append(pd.DataFrame({
             "match_id": f"synth_{m}",
             "game_time": t,
@@ -44,19 +45,46 @@ def _synthetic_dataset(n_matches: int = 4, n_wards_per_match: int = 60,
             "networth_advantage": rng.normal(0, 5000, n),
             "xp_advantage": rng.normal(0, 5000, n),
             "last_x": last_x, "last_y": last_y,
+            "last_cell": last_cell,
+            "last_row": (last_cell // 8).astype(np.int16),
+            "last_col": (last_cell % 8).astype(np.int16),
+            "proj_x": last_x, "proj_y": last_y, "proj_cell": last_cell,
             "time_unseen": rng.uniform(0, 30, n),
+            "vx_15s": rng.normal(0, 100, n), "vy_15s": rng.normal(0, 100, n),
+            "warder_mean_x_7m": last_x, "warder_mean_y_7m": last_y,
+            "warder_vis_ratio_7m": rng.uniform(0.1, 0.8, n),
+            "our_team_cx": rng.uniform(-4000, 4000, n),
+            "our_team_cy": rng.uniform(-4000, 4000, n),
+            "dist_to_our_team": rng.uniform(500, 6000, n),
+            "our_team_cx_7m": rng.uniform(-4000, 4000, n),
+            "our_team_cy_7m": rng.uniform(-4000, 4000, n),
+            "enemy_team_cx_7m": rng.uniform(-4000, 4000, n),
+            "enemy_team_cy_7m": rng.uniform(-4000, 4000, n),
             "dist_roshan": rng.uniform(0, 8000, n),
             "dist_tormentor": rng.uniform(0, 8000, n),
             "dist_nearest_ally_tower": rng.uniform(0, 6000, n),
             "dist_nearest_enemy_tower": rng.uniform(0, 6000, n),
+            "ally_t1_alive": rng.integers(0, 4, n).astype(np.int8),
+            "enemy_t1_alive": rng.integers(0, 4, n).astype(np.int8),
+            "ally_towers_alive": rng.integers(5, 12, n).astype(np.int8),
+            "enemy_towers_alive": rng.integers(5, 12, n).astype(np.int8),
+            "last_tower_kill_x": np.full(n, -1.0),
+            "last_tower_kill_y": np.full(n, -1.0),
+            "time_since_tower_kill": np.full(n, -1.0),
             "local_deaths_60s": rng.integers(0, 5, n).astype(np.int16),
             "local_buildings_60s": rng.integers(0, 2, n).astype(np.int16),
             "local_min_death_dist": rng.uniform(0, 3000, n),
             "deaths_60s_global": rng.integers(0, 8, n).astype(np.int16),
+            "deaths_7m_global": rng.integers(0, 20, n).astype(np.int16),
+            "local_deaths_7m": rng.integers(0, 6, n).astype(np.int16),
+            "deaths_7m_cx": rng.uniform(-4000, 4000, n),
+            "deaths_7m_cy": rng.uniform(-4000, 4000, n),
+            "last_death_x": rng.uniform(-4000, 4000, n),
+            "last_death_y": rng.uniform(-4000, 4000, n),
+            "time_since_last_death": rng.uniform(0, 200, n),
             "obs_bought_60s": rng.integers(0, 3, n).astype(np.int8),
             "obs_bought_120s": rng.integers(0, 4, n).astype(np.int8),
             "time_since_obs_buy": rng.uniform(0, 200, n),
-            "slot": rng.integers(5, 10, n).astype(np.int8),
             "team": np.ones(n, np.int8),
             "hero_id": rng.integers(1, 30, n).astype(np.int16),
             "cell": xy_to_cell(ward_x, ward_y, DEFAULT_CONFIG).astype(np.int16),
@@ -82,44 +110,51 @@ def test_proba_heatmap():
 
 
 def test_train_and_predict():
+    import json, tempfile
     df = _synthetic_dataset()
     model, meta = train_ward_classifier(
         df,
+        model_type="spatial",
         params_override={
-            "iterations": 80, "learning_rate": 0.3, "depth": 5,
-            "min_data_in_leaf": 1, "metric_period": 20,
-            "early_stopping_rounds": None,   # на крошечной выборке не нужен
+            "iterations": 40, "learning_rate": 0.2, "depth": 4,
+            "metric_period": 20, "early_stopping_rounds": None,
         },
     )
-    assert meta["feature_cols"] and len(meta["present_cells"]) > 1
-
-    row = df.iloc[[0]][meta["feature_cols"]]
-    heat = predict_heatmap(model, row)
+    assert meta["model_type"] == "spatial" and "priors" in meta
+    row = df.iloc[[0]]
+    heat = predict_heatmap(model, row, meta=meta)
     assert heat.shape == (8, 8)
     assert abs(heat.sum() - 1.0) < 1e-6
-    # argmax клетки heatmap совпадает с предсказанием модели в большинстве случаев
-    assert int(np.argmax(heat)) in model.classes_
+
+    # Проверка сохранения/загрузки spatial-модели и метаданных
+    with tempfile.TemporaryDirectory() as tmp:
+        mp, jp = str(Path(tmp) / "m.cbm"), str(Path(tmp) / "m.json")
+        model.save_model(mp)
+        save_meta(jp, meta)
+        loaded_meta = json.loads(Path(jp).read_text(encoding="utf-8"))
+        loaded_model = load_model(mp, loaded_meta)
+        heat2 = predict_heatmap(loaded_model, row, meta=loaded_meta)
+        assert np.allclose(heat, heat2, atol=1e-6)
 
 
 def test_evaluate_quality():
     df = _synthetic_dataset()
     model, meta = train_ward_classifier(
         df,
+        model_type="spatial",
         params_override={
-            "iterations": 80, "learning_rate": 0.3, "depth": 5,
-            "min_data_in_leaf": 1, "metric_period": 20,
-            "early_stopping_rounds": None,
+            "iterations": 40, "learning_rate": 0.2, "depth": 4,
+            "metric_period": 20, "early_stopping_rounds": None,
         },
     )
-    metrics = evaluate_quality(model, df)
+    metrics = evaluate_quality(model, df, meta=meta)
     assert metrics["n_val"] > 0
-    for key in ("top1", "top3", "frequency_top1", "uniform_top1",
+    for key in ("top1", "top3", "top5", "near_miss", "frequency_top1", "uniform_top1",
                 "last_position_top1", "last_position_coverage"):
         assert 0.0 <= metrics[key] <= 1.0, key
+    assert metrics["nll"] > 0.0
     assert abs(metrics["uniform_top1"] - 1 / 64) < 1e-9
-    # в синтетике вард привязан к позиции: baseline last_position должен работать
     assert metrics["last_position_coverage"] == 1.0
-    # Top-1 должен быть <= Top-3 и строго совпадать с argmax вероятностей
     assert metrics["top1"] <= metrics["top3"] + 1e-12
     assert "by_phase" in metrics and set(metrics["by_phase"]) <= {"early", "mid", "late"}
     assert sum(p["n_val"] for p in metrics["by_phase"].values()) == metrics["n_val"]
@@ -157,15 +192,16 @@ def test_live_only_excludes_replay_features():
     model, meta = train_ward_classifier(
         df,
         live_only=True,
+        model_type="spatial",
         params_override={
-            "iterations": 40, "learning_rate": 0.3, "depth": 4,
-            "min_data_in_leaf": 1, "metric_period": 20,
-            "early_stopping_rounds": None,
+            "iterations": 30, "learning_rate": 0.2, "depth": 4,
+            "metric_period": 20, "early_stopping_rounds": None,
         },
     )
     assert meta["live_only"] is True
     assert not (set(REPLAY_ONLY_FEATURES) & set(meta["feature_cols"]))
-    metrics = evaluate_quality(model, df)
+    assert not (set(REPLAY_ONLY_FEATURES) & set(meta["candidate_cols"]))
+    metrics = evaluate_quality(model, df, meta=meta)
     assert metrics["n_val"] > 0
 
 

@@ -14,12 +14,11 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from catboost import CatBoostClassifier
 
 from wardpred.config import DEFAULT_CONFIG, WardConfig
 from wardpred.features import build_snapshots
 from wardpred.loader import load_match
-from wardpred.model import GRID, predict_heatmap
+from wardpred.model import GRID, load_model, predict_heatmap
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -89,16 +88,14 @@ def main() -> int:
 
     with open(args.meta, encoding="utf-8") as fh:
         meta = json.load(fh)
-    feature_cols = meta["feature_cols"]
 
-    model = CatBoostClassifier()
-    model.load_model(args.model)
+    model = load_model(args.model, meta)
 
     match = _load_perspective(Path(args.match), args.slot, DEFAULT_CONFIG)
     snap = build_snapshots(match, np.array([args.time]), np.array([args.slot]), DEFAULT_CONFIG)
-    X = snap[feature_cols]
+    X = snap if meta.get("model_type") == "spatial" else snap[meta["feature_cols"]]
 
-    heatmap = predict_heatmap(model, X, sigma=args.sigma)
+    heatmap = predict_heatmap(model, X, sigma=args.sigma, meta=meta)
     flat = heatmap.ravel()
     k = min(args.top_k, len(flat))
     top_cells = np.argsort(-flat)[:k]
