@@ -22,6 +22,7 @@ WANTED_CLASSES = (
     "CDOTA_Unit_Tormentor",
     "CDOTA_Unit_Miniboss",
     "CDOTA_Unit_Fountain",
+    "CDOTA_Unit_Twin_Gate",
     "CDOTA_BaseNPC_Barracks",
     "CDOTA_BaseNPC_Fort",
 )

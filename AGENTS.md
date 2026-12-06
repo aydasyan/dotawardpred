@@ -18,7 +18,7 @@ DotaWardPrediction — учебный ML-пайплайн на Python для п�
 - `wardpred/__init__.py` — публично экспортирует конфигурацию, загрузчики, построение признаков (`build_match_features`, `build_snapshots`), `FEATURE_COLS` и `REPLAY_ONLY_FEATURES`; функции модели импортируются из `wardpred.model`.
 - `train.py` — CLI обучения: расширяет glob-пути или читает `--cache` pickle, обучает модель (`--model-type spatial|multiclass`, `--live-only`) и сохраняет артефакты.
 - `predict.py` — CLI inference: строит снэпшот для заданных `--time` и `--slot` через `build_snapshots`, выводит Top-K клеток и ASCII-тепловую карту 8×8 (опционально `--json-out`).
-- `collect_dataset.py` — CLI сбора датасета: OpenDota API (`/api/proMatches` или `/api/parsedMatches`) → `gem.fetch_replay` → `.json.gz` кэш (по умолчанию удаляет `.dem` после кэширования).
+- `collect_dataset.py` — CLI сбора датасета: OpenDota API (`/api/proMatches`, `/api/parsedMatches` или `/api/publicMatches`) → `gem.fetch_replay` → `.json.gz` кэш (по умолчанию удаляет `.dem` после кэширования). Фильтры списка до скачивания: окно дат `--since/--until`, MMR `--min-rank-tier/--max-rank-tier` (только public, `avg_rank_tier`; 5–6k MMR ≈ 70–79). Дубли не скачиваются: кэш `<match_id>.json[.gz]` проверяется перед скачиванием.
 - `experiments.py` — A/B-матрица качества: веса классов × loss × границы карты (±6800/±8200); кэширует собранные признаки в `data/features_*.pkl` (pickle, без новых зависимостей).
 - `analyze_errors.py` — post-hoc разбор ошибок на валидации: near-miss по Чебышёву, ошибки по фазам и `time_unseen`, топ пар «истина → предсказание».
 - `tests/test_smoke.py` — синтетический сквозной тест JSONL → загрузка → признаки, без обучения CatBoost.
@@ -90,7 +90,7 @@ python -m pip install -r requirements.txt
 
 Все зависимые от парсера и патча значения держите в `wardpred/config.py`, а не разносите по алгоритмам. Перед работой с реальными данными проверьте систему координат, landmarks, башни, фазы дня/ночи и длины окон.
 
-Текущие координаты башен и landmarks извлечены entity-экстрактором (`extract_buildings.py`) из реплеев patch 7.4x — это сверенная калибровка, а не примеры, но она привязана к конкретной карте: смена патча требует пересборки (`python extract_buildings.py replays/*.dem` с правкой имени реплея внутри скрипта). Окна 60/120 с и радиус 1500 — конструктивные гиперпараметры, не калибровка патча. День/ночь (фаза 300 с) сверена с циклом gem.
+Текущие координаты башен и landmarks извлечены entity-экстрактором (`extract_buildings.py`) и откалиброваны под patch **7.41** (целевая кампания сбора — 7.41f, окно 1.10–15.11.2026). Важно: в 7.42 мидовые T1/T2 сдвинуты к центру на ~260–360 ед. (проверено сравнением дампов 7.41 ↔ 7.42), остальные башни и landmarks совпадают. Для данных другого патча конфиг пересобирается: `python extract_buildings.py <replay.dem>`. Окна 60/120 с и радиус 1500 — конструктивные гиперпараметры, не калибровка патча. День/ночь (фаза 300 с) сверена с циклом gem.
 
 ## Стиль кода
 
