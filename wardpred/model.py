@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -66,6 +67,38 @@ SPATIAL_PARAMS = dict(
     allow_writing_files=False,
     metric_period=200,
 )
+
+# Разнообразные конфигурации глубин/регуляризации для SpatialWardEnsemble
+ENSEMBLE_CONFIGS: Tuple[dict, ...] = (
+    dict(depth=6, l2_leaf_reg=10.0, learning_rate=0.035, random_strength=1.0),
+    dict(depth=5, l2_leaf_reg=15.0, learning_rate=0.04, random_strength=1.5),
+    dict(depth=7, l2_leaf_reg=20.0, learning_rate=0.03, random_strength=1.5),
+)
+
+
+def _ensemble_member_paths(model_path: str, count: int) -> List[Path]:
+    p = Path(model_path)
+    return [p.with_name(f"{p.stem}_{i}{p.suffix}") for i in range(count)]
+
+
+class SpatialWardEnsemble:
+    """Ансамбль нескольких CatBoostRanker (разные глубины/регуляризация) с усреднением логитов."""
+
+    def __init__(self, models: List[CatBoostRanker]):
+        self.models = models
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        preds = [np.asarray(m.predict(X), dtype=np.float64) for m in self.models]
+        return np.mean(preds, axis=0)
+
+    def get_best_iteration(self) -> int:
+        return int(round(np.mean([m.get_best_iteration() for m in self.models])))
+
+    def save_model(self, path: str) -> List[str]:
+        member_paths = _ensemble_member_paths(path, len(self.models))
+        for m, mp in zip(self.models, member_paths):
+            m.save_model(str(mp))
+        return [mp.name for mp in member_paths]
 
 
 class TopKAccuracy:
@@ -212,6 +245,65 @@ def _col_or_default(df: pd.DataFrame, col: str, default: float, dtype=np.float32
     return np.full(len(df), default, dtype=dtype)
 
 
+def _dynamic_cell_tower_dists(df: pd.DataFrame, cx: np.ndarray, cy: np.ndarray,
+                              cfg: WardConfig) -> Tuple[np.ndarray, np.ndarray]:
+    """Динамическое расстояние от каждой из 64 клеток до ближайшей ЖИВОЙ башни на момент T.
+
+    Вычисляется векторно по битовой маске ``alive_towers_mask`` (порядок башен из cfg).
+    Возвращает кортеж плоских float32 массивов длиной ``n * 64``: (ally, enemy).
+    """
+    n = len(df)
+    towers = list(cfg.tower_positions.values())
+    if not towers:
+        neg = np.full(n * N_CELLS, -1.0, dtype=np.float32)
+        return neg, neg.copy()
+
+    # Предвычисленная матрица расстояний (n_towers, 64)
+    t_xy = np.array([(x, y) for x, y, _ in towers], dtype=np.float32)
+    t_team = np.array([tm for _, _, tm in towers], dtype=np.int8)
+    dist_mat = np.hypot(cx[None, :] - t_xy[:, 0:1], cy[None, :] - t_xy[:, 1:2])  # (T, 64)
+
+    default_mask = (1 << min(len(towers), 31)) - 1
+    masks = _col_or_default(df, "alive_towers_mask", default_mask, np.int32)
+    support_team = _col_or_default(df, "team", 0, np.int8)
+
+    best_ally = np.full((n, N_CELLS), np.inf, dtype=np.float32)
+    best_enemy = np.full((n, N_CELLS), np.inf, dtype=np.float32)
+    for i in range(min(len(towers), 31)):
+        alive = ((masks >> i) & 1).astype(bool)
+        if not alive.any():
+            continue
+        is_ally = alive & (t_team[i] == support_team)
+        is_enemy = alive & (t_team[i] != support_team) & (t_team[i] >= 0)
+        d = dist_mat[i]
+        if is_ally.any():
+            best_ally[is_ally] = np.minimum(best_ally[is_ally], d)
+        if is_enemy.any():
+            best_enemy[is_enemy] = np.minimum(best_enemy[is_enemy], d)
+
+    ally_out = np.where(np.isfinite(best_ally), best_ally, -1.0).ravel().astype(np.float32)
+    enemy_out = np.where(np.isfinite(best_enemy), best_enemy, -1.0).ravel().astype(np.float32)
+    return ally_out, enemy_out
+
+
+def _unpack_mask_features(df: pd.DataFrame, col: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Распаковать 64-битную маску клеток в (has_cell, count_3x3) длиной n*64."""
+    n = len(df)
+    if col not in df.columns:
+        zeros = np.zeros(n * N_CELLS, dtype=np.int8)
+        return zeros, zeros.copy()
+    masks = np.ascontiguousarray(df[col].to_numpy(dtype=np.int64)).view(np.uint64)
+    bits = np.arange(N_CELLS, dtype=np.uint64)[None, :]
+    has = ((masks[:, None] >> bits) & np.uint64(1)).astype(np.int8)  # (n, 64)
+    grid = has.reshape(n, GRID, GRID)
+    padded = np.pad(grid, ((0, 0), (1, 1), (1, 1)), mode="constant")
+    adj = np.zeros((n, GRID, GRID), dtype=np.int8)
+    for dr in range(3):
+        for dc in range(3):
+            adj += padded[:, dr:dr + GRID, dc:dc + GRID]
+    return has.ravel(), adj.ravel()
+
+
 def build_candidate_table(df: pd.DataFrame, prior_mats,
                           live_only: bool = False,
                           cfg: WardConfig = DEFAULT_CONFIG) -> pd.DataFrame:
@@ -228,6 +320,15 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
         np.hypot(cx - cfg.landmarks["tormentor_a"][0], cy - cfg.landmarks["tormentor_a"][1]),
         np.hypot(cx - cfg.landmarks["tormentor_b"][0], cy - cfg.landmarks["tormentor_b"][1]),
     )
+    has_gates = ("gate_a" in cfg.landmarks) and ("gate_b" in cfg.landmarks)
+    if has_gates:
+        ga_x, ga_y = cfg.landmarks["gate_a"]
+        gb_x, gb_y = cfg.landmarks["gate_b"]
+        c_dist_ga = np.hypot(cx - ga_x, cy - ga_y)
+        c_dist_gb = np.hypot(cx - gb_x, cy - gb_y)
+        gate_c = np.minimum(c_dist_ga, c_dist_gb)
+    else:
+        gate_c = np.full(N_CELLS, -1.0, dtype=np.float32)
 
     lx = _col_or_default(df, "last_x", -1.0)[:, None]
     ly = _col_or_default(df, "last_y", -1.0)[:, None]
@@ -251,6 +352,16 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
     dist_last = np.where(known, np.hypot(dx, dy), -1.0)
     dist_proj = np.where(known, np.hypot(cx[None, :] - px, cy[None, :] - py), -1.0)
 
+    # Эффективное расстояние с учётом телепорта через Twin Gate (штраф 3с ≈ 1000 u)
+    if has_gates:
+        l_dist_ga = np.hypot(lx - ga_x, ly - ga_y)
+        l_dist_gb = np.hypot(lx - gb_x, ly - gb_y)
+        via_gate = np.minimum(l_dist_ga + c_dist_gb[None, :],
+                              l_dist_gb + c_dist_ga[None, :]) + 1000.0
+        eff_dist_last = np.where(known, np.minimum(dist_last, via_gate), -1.0)
+    else:
+        eff_dist_last = dist_last
+
     v_norm = np.hypot(vx, vy)
     d_norm = np.hypot(dx, dy)
     cos_vel = np.where(
@@ -266,11 +377,26 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
     is_last = (c_row[None, :] == lrow) & (c_col[None, :] == lcol) & known
     is_proj = (np.arange(N_CELLS, dtype=np.int16)[None, :] == p_cell) & known
     reach_ratio = np.where(known, dist_last / (350.0 * np.maximum(tu, 1.0) + 600.0), -1.0)
+    eff_reach_ratio = np.where(known, eff_dist_last / (350.0 * np.maximum(tu, 1.0) + 600.0), -1.0)
 
     team_arr = _col_or_default(df, "team", 0, np.int8)
     sign = np.where(team_arr == 0, 1.0, -1.0)[:, None]
     fwd_dx = np.where(known, dx * sign, 0.0)
     fwd_dy = np.where(known, dy * sign, 0.0)
+
+    # Геометрия карты для каждой клетки: река (x + y = 0), своя/чужая половина, центр
+    river_dist = (np.abs(cx + cy) / np.sqrt(2.0)).astype(np.float32)
+    center_dist = np.hypot(cx, cy).astype(np.float32)
+    cell_side = ((cx + cy)[None, :] * sign).ravel().astype(np.float32)
+
+    # Динамические расстояния от клетки c до ближайших живых башен на момент T
+    cell_ally_tw, cell_enemy_tw = _dynamic_cell_tower_dists(df, cx, cy, cfg)
+    tw_ok = (cell_ally_tw >= 0.0) & (cell_enemy_tw >= 0.0)
+    cell_frontline = np.where(tw_ok, cell_ally_tw - cell_enemy_tw, 0.0).astype(np.float32)
+
+    # 64-битные пространственные маски наших активных вардов и смертей за 7 мин
+    cell_has_our_ward, cell_our_ward_adj = _unpack_mask_features(df, "our_wards_cells_mask")
+    cell_has_death_7m, cell_deaths_7m_adj = _unpack_mask_features(df, "deaths_7m_cells_mask")
 
     def rep(col: str, default: float = -1.0, dtype=np.float32) -> np.ndarray:
         return np.repeat(_col_or_default(df, col, default, dtype), N_CELLS)
@@ -283,7 +409,19 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
         "cell_y": np.tile(cy, n),
         "cell_dist_roshan": np.tile(rosh, n),
         "cell_dist_tormentor": np.tile(torm, n),
+        "cell_dist_gate": np.tile(gate_c, n),
+        "cell_river_dist": np.tile(river_dist, n),
+        "cell_dist_center": np.tile(center_dist, n),
+        "cell_side": cell_side,
+        "cell_dist_ally_tower": cell_ally_tw,
+        "cell_dist_enemy_tower": cell_enemy_tw,
+        "cell_frontline_diff": cell_frontline,
+        "cell_has_our_ward": cell_has_our_ward,
+        "cell_our_ward_adj": cell_our_ward_adj,
+        "cell_has_death_7m": cell_has_death_7m,
+        "cell_deaths_7m_adj": cell_deaths_7m_adj,
         "dist_last": dist_last.ravel().astype(np.float32),
+        "eff_dist_last": eff_dist_last.ravel().astype(np.float32),
         "dist_proj": dist_proj.ravel().astype(np.float32),
         "fwd_dx": fwd_dx.ravel().astype(np.float32),
         "fwd_dy": fwd_dy.ravel().astype(np.float32),
@@ -293,6 +431,7 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
         "is_proj_cell": is_proj.ravel().astype(np.int8),
         "cos_vel": cos_vel.ravel().astype(np.float32),
         "reach_ratio": reach_ratio.ravel().astype(np.float32),
+        "eff_reach_ratio": eff_reach_ratio.ravel().astype(np.float32),
         "dist_warder_7m": _dist_to_point(df, "warder_mean_x_7m", "warder_mean_y_7m", cx, cy),
         "dist_our_team": _dist_to_point(df, "our_team_cx", "our_team_cy", cx, cy),
         "dist_our_team_7m": _dist_to_point(df, "our_team_cx_7m", "our_team_cy_7m", cx, cy),
@@ -319,6 +458,7 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
         "enemy_towers_alive": rep("enemy_towers_alive", 11, np.int8),
         "deaths_7m_global": rep("deaths_7m_global", 0.0),
         "local_deaths_7m": rep("local_deaths_7m", 0.0),
+        "our_wards_active": rep("our_wards_active", 0.0, np.int16),
         "time_since_last_death": rep("time_since_last_death", -1.0),
         "time_since_tower_kill": rep("time_since_tower_kill", -1.0),
     }
@@ -335,9 +475,20 @@ def _softmax_rows(scores_2d: np.ndarray) -> np.ndarray:
     return e / e.sum(axis=1, keepdims=True)
 
 
+def _fit_single_ranker(train_pool: Pool, val_pool: Pool, params: dict) -> CatBoostRanker:
+    p = {**params}
+    early_stopping = p.pop("early_stopping_rounds", 150)
+    model = CatBoostRanker(**p)
+    fit_kwargs = dict(eval_set=val_pool, verbose=p.get("metric_period", 200))
+    if early_stopping is not None:
+        fit_kwargs["early_stopping_rounds"] = early_stopping
+    model.fit(train_pool, **fit_kwargs)
+    return model
+
+
 def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
                    val_fraction: float, seed: int, live_only: bool,
-                   params_override: Optional[dict], cfg: WardConfig):
+                   ensemble: bool, params_override: Optional[dict], cfg: WardConfig):
     splitter = GroupShuffleSplit(n_splits=1, test_size=val_fraction, random_state=seed)
     train_idx, val_idx = next(splitter.split(df, df[target_col], groups=df[group_col]))
     tr_df = df.iloc[train_idx].reset_index(drop=True)
@@ -357,24 +508,40 @@ def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
             == np.repeat(va_df[target_col].to_numpy(np.int64), N_CELLS)).astype(np.float32)
     g_va = np.repeat(np.arange(len(va_df), dtype=np.int32), N_CELLS)
 
-    params = {**SPATIAL_PARAMS}
-    if params_override:
-        params.update(params_override)
-    early_stopping = params.pop("early_stopping_rounds", 150)
-
     train_pool = Pool(X_tr, y_tr, group_id=g_tr)
     val_pool = Pool(X_va, y_va, group_id=g_va)
 
-    model = CatBoostRanker(**params)
-    fit_kwargs = dict(eval_set=val_pool, verbose=params.get("metric_period", 200))
-    if early_stopping is not None:
-        fit_kwargs["early_stopping_rounds"] = early_stopping
-    model.fit(train_pool, **fit_kwargs)
-
     excluded = set(REPLAY_ONLY_FEATURES) if live_only else set()
     feature_cols = [c for c in FEATURE_COLS if c in df.columns and c not in excluded]
+
+    if ensemble:
+        models = []
+        base_seed = int((params_override or {}).get("random_seed", SPATIAL_PARAMS["random_seed"]))
+        for idx, cfg_ov in enumerate(ENSEMBLE_CONFIGS):
+            params = {**SPATIAL_PARAMS, **cfg_ov, **(params_override or {}),
+                      "random_seed": base_seed + idx}
+            models.append(_fit_single_ranker(train_pool, val_pool, params))
+        model = SpatialWardEnsemble(models)
+        meta = {
+            "model_type": "spatial",
+            "ensemble": True,
+            "ensemble_size": len(models),
+            "ensemble_iterations": [int(m.get_best_iteration()) for m in models],
+            "feature_cols": feature_cols,
+            "candidate_cols": list(X_tr.columns),
+            "cat_cols": [],
+            "live_only": live_only,
+            "present_cells": list(range(N_CELLS)),
+            "best_iteration": model.get_best_iteration(),
+            "priors": priors,
+        }
+        return model, meta
+
+    params = {**SPATIAL_PARAMS, **(params_override or {})}
+    model = _fit_single_ranker(train_pool, val_pool, params)
     meta = {
         "model_type": "spatial",
+        "ensemble": False,
         "feature_cols": feature_cols,
         "candidate_cols": list(X_tr.columns),
         "cat_cols": [],
@@ -393,6 +560,7 @@ def train_ward_classifier(df: pd.DataFrame,
                           seed: int = 2026,
                           live_only: bool = False,
                           model_type: str = "spatial",
+                          ensemble: bool = False,
                           params_override: Optional[dict] = None,
                           cfg: WardConfig = DEFAULT_CONFIG):
     """Сплит ПО МАТЧАМ (не по строкам!) + обучение spatial или multiclass модели.
@@ -402,7 +570,9 @@ def train_ward_classifier(df: pd.DataFrame,
     """
     if model_type == "spatial":
         return _train_spatial(df, target_col, group_col, val_fraction, seed,
-                              live_only, params_override, cfg)
+                              live_only, ensemble, params_override, cfg)
+    if ensemble:
+        raise ValueError("ensemble=True поддерживается только для model_type='spatial'")
 
     excluded = set(REPLAY_ONLY_FEATURES) if live_only else set()
     feature_cols = [c for c in FEATURE_COLS if c in df.columns and c not in excluded]
@@ -478,6 +648,46 @@ def _subset_metrics(top_labels: np.ndarray, yt: np.ndarray,
     return m
 
 
+def is_spatial_model(model, meta: Optional[dict] = None) -> bool:
+    return isinstance(model, (CatBoostRanker, SpatialWardEnsemble)) or bool(
+        meta and meta.get("model_type") == "spatial"
+    )
+
+
+def predict_proba_matrix(model, df: pd.DataFrame,
+                         meta: Optional[dict] = None,
+                         cfg: WardConfig = DEFAULT_CONFIG) -> Tuple[np.ndarray, np.ndarray]:
+    """Единый inference для spatial (CatBoostRanker/Ensemble) и multiclass.
+
+    Возвращает `(proba (n, n_classes), classes (n_classes,))`.
+    """
+    if is_spatial_model(model, meta):
+        if not meta or "priors" not in meta:
+            raise ValueError("Для spatial-модели требуется meta с ключом 'priors'")
+        rows = df.reset_index(drop=True)
+        classes = np.arange(N_CELLS, dtype=np.int64)
+        if len(rows) == 0:
+            return np.empty((0, N_CELLS), dtype=np.float64), classes
+        live_only = bool(meta.get("live_only", False))
+        X_cand = build_candidate_table(rows, _apply_spatial_priors(rows, meta["priors"]),
+                                       live_only=live_only, cfg=cfg)
+        cand_cols = meta.get("candidate_cols")
+        if cand_cols:
+            X_cand = X_cand[cand_cols]
+        scores = np.asarray(model.predict(X_cand), dtype=np.float64).reshape(len(rows), N_CELLS)
+        return _softmax_rows(scores), classes
+
+    if meta and meta.get("feature_cols"):
+        feature_cols = list(meta["feature_cols"])
+    elif getattr(model, "feature_names_", None):
+        feature_cols = list(model.feature_names_)
+    else:
+        feature_cols = [c for c in FEATURE_COLS if c in df.columns]
+    proba = np.asarray(model.predict_proba(df[feature_cols]), dtype=np.float64)
+    classes = np.asarray(model.classes_, dtype=np.int64)
+    return proba, classes
+
+
 def evaluate_quality(model, df: pd.DataFrame,
                      target_col: str = "cell", group_col: str = "match_id",
                      val_fraction: float = 0.2, seed: int = 2026,
@@ -493,41 +703,24 @@ def evaluate_quality(model, df: pd.DataFrame,
     tr_df = df.iloc[train_idx].reset_index(drop=True)
     y_train = tr_df[target_col].astype(int)
 
-    is_spatial = isinstance(model, CatBoostRanker) or (meta and meta.get("model_type") == "spatial")
-    if is_spatial:
+    if is_spatial_model(model, meta):
         val_rows = df.iloc[val_idx].reset_index(drop=True)
         if len(val_rows) == 0:
             return {"n_val": 0}
-        priors = (meta or {}).get("priors") or fit_spatial_priors(tr_df, target_col)
-        live_only = bool((meta or {}).get("live_only", False))
-        X_va = build_candidate_table(val_rows, _apply_spatial_priors(val_rows, priors),
-                                     live_only=live_only, cfg=cfg)
-        cand_cols = (meta or {}).get("candidate_cols")
-        if cand_cols:
-            X_va = X_va[cand_cols]
-        scores = np.asarray(model.predict(X_va), dtype=np.float64).reshape(len(val_rows), N_CELLS)
-        proba = _softmax_rows(scores)
-        classes = np.arange(N_CELLS, dtype=np.int64)
+        local_meta = dict(meta or {})
+        if "priors" not in local_meta:
+            local_meta["priors"] = fit_spatial_priors(tr_df, target_col)
+        proba, classes = predict_proba_matrix(model, val_rows, meta=local_meta, cfg=cfg)
         yt = val_rows[target_col].astype(int).to_numpy()
     else:
-        model_features = getattr(model, "feature_names_", None)
-        if model_features:
-            feature_cols = list(model_features)
-        else:
-            feature_cols = [c for c in FEATURE_COLS if c in df.columns]
-        X = df[feature_cols]
-        y = df[target_col].astype(int)
-
-        classes = np.asarray(model.classes_)
-        y_val = y.iloc[val_idx]
+        classes = np.asarray(model.classes_, dtype=np.int64)
+        y_val = df[target_col].astype(int).iloc[val_idx]
         seen = y_val.isin(classes).to_numpy()
         val_rows = df.iloc[val_idx][seen]
-        X_val = X.iloc[val_idx][seen]
-        y_val = y_val[seen]
-        if len(y_val) == 0:
+        if len(val_rows) == 0:
             return {"n_val": 0}
-        proba = model.predict_proba(X_val)
-        yt = y_val.to_numpy()
+        proba, classes = predict_proba_matrix(model, val_rows, meta=meta, cfg=cfg)
+        yt = val_rows[target_col].astype(int).to_numpy()
 
     k_max = min(max(ks), proba.shape[1])
     top = np.argpartition(-proba, k_max - 1, axis=1)[:, :k_max]
@@ -582,27 +775,26 @@ def predict_heatmap(model, X: pd.DataFrame,
                     meta: Optional[dict] = None,
                     cfg: WardConfig = DEFAULT_CONFIG) -> np.ndarray:
     """X — один снэпшот (DataFrame 1×n_features) → сглаженная карта 8x8."""
-    if isinstance(model, CatBoostRanker) or (meta and meta.get("model_type") == "spatial"):
-        if not meta or "priors" not in meta:
-            raise ValueError("Для spatial-модели требуется meta с ключом 'priors'")
-        live_only = bool(meta.get("live_only", False))
-        X_cand = build_candidate_table(X.reset_index(drop=True),
-                                       _apply_spatial_priors(X.reset_index(drop=True), meta["priors"]),
-                                       live_only=live_only, cfg=cfg)
-        cand_cols = meta.get("candidate_cols")
-        if cand_cols:
-            X_cand = X_cand[cand_cols]
-        scores = np.asarray(model.predict(X_cand), dtype=np.float64).reshape(1, N_CELLS)
-        proba = _softmax_rows(scores)[0]
-        return proba_to_heatmap(proba, np.arange(N_CELLS, dtype=np.int64), sigma)
-
-    proba = model.predict_proba(X)
-    return proba_to_heatmap(proba[0], np.asarray(model.classes_), sigma)
+    proba, classes = predict_proba_matrix(model, X, meta=meta, cfg=cfg)
+    return proba_to_heatmap(proba[0], classes, sigma)
 
 
 def load_model(model_path: str, meta: Optional[dict] = None):
-    """Загрузить CatBoostRanker (spatial) или CatBoostClassifier (multiclass) по meta."""
+    """Загрузить CatBoostRanker, SpatialWardEnsemble или CatBoostClassifier по meta."""
     if meta and meta.get("model_type") == "spatial":
+        if meta.get("ensemble"):
+            base_dir = Path(model_path).parent
+            if meta.get("ensemble_files"):
+                paths = [base_dir / name for name in meta["ensemble_files"]]
+            else:
+                paths = _ensemble_member_paths(
+                    model_path, int(meta.get("ensemble_size", len(ENSEMBLE_CONFIGS))))
+            models = []
+            for p in paths:
+                m = CatBoostRanker()
+                m.load_model(str(p))
+                models.append(m)
+            return SpatialWardEnsemble(models)
         model = CatBoostRanker()
     else:
         model = CatBoostClassifier()
