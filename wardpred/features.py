@@ -36,14 +36,17 @@ FEATURE_COLS: List[str] = [
     "our_team_cx", "our_team_cy", "dist_to_our_team",
     "our_team_cx_7m", "our_team_cy_7m",
     "enemy_team_cx_7m", "enemy_team_cy_7m",
-    "dist_roshan", "dist_tormentor",
+    "dist_roshan", "dist_tormentor", "dist_nearest_gate",
     "dist_nearest_ally_tower", "dist_nearest_enemy_tower",
     "ally_t1_alive", "enemy_t1_alive", "ally_towers_alive", "enemy_towers_alive",
+    "alive_towers_mask",
     "last_tower_kill_x", "last_tower_kill_y", "time_since_tower_kill",
     "local_deaths_60s", "local_buildings_60s", "local_min_death_dist",
     "deaths_60s_global",
     "deaths_7m_global", "local_deaths_7m", "deaths_7m_cx", "deaths_7m_cy",
+    "deaths_7m_cells_mask",
     "last_death_x", "last_death_y", "time_since_last_death",
+    "our_wards_active", "our_wards_cells_mask",
     "obs_bought_60s", "obs_bought_120s", "time_since_obs_buy",
     "team", "hero_id",
 ]
@@ -298,19 +301,22 @@ def _team_centroid_window(frames: List[Optional[pd.DataFrame]], times: np.ndarra
 
 
 def _alive_tower_counts(towers: pd.DataFrame, support_team: np.ndarray, obs_t: np.ndarray):
-    """Количество живых T1 и всех башен у своей (support_team) и вражеской команд."""
+    """Количество живых T1 и всех башен + int32 битовая маска живых башен (по порядку в конфиге)."""
     n = len(obs_t)
     ally_t1 = np.zeros(n, dtype=np.int8)
     enemy_t1 = np.zeros(n, dtype=np.int8)
     ally_all = np.zeros(n, dtype=np.int8)
     enemy_all = np.zeros(n, dtype=np.int8)
+    alive_mask = np.zeros(n, dtype=np.int32)
     if towers.empty:
-        return ally_t1, enemy_t1, ally_all, enemy_all
+        return ally_t1, enemy_t1, ally_all, enemy_all, alive_mask
     tteam = towers["team"].to_numpy()
     tdead = towers["destroyed_at"].to_numpy(np.float64)
     is_t1 = towers["name"].str.contains("tower1", na=False).to_numpy()
     for i in range(len(towers)):
         alive = obs_t < tdead[i]
+        if i < 31:
+            alive_mask |= alive.astype(np.int32) << i
         ally = alive & (tteam[i] == support_team)
         enemy = alive & (tteam[i] != support_team) & (tteam[i] >= 0)
         ally_all += ally.astype(np.int8)
@@ -318,7 +324,27 @@ def _alive_tower_counts(towers: pd.DataFrame, support_team: np.ndarray, obs_t: n
         if is_t1[i]:
             ally_t1 += ally.astype(np.int8)
             enemy_t1 += enemy.astype(np.int8)
-    return ally_t1, enemy_t1, ally_all, enemy_all
+    return ally_t1, enemy_t1, ally_all, enemy_all, alive_mask
+
+
+def _window_cells_mask(ev_t: np.ndarray, ev_x: np.ndarray, ev_y: np.ndarray,
+                       times: np.ndarray, window: float,
+                       cfg: WardConfig) -> Tuple[np.ndarray, np.ndarray]:
+    """64-битная маска активных клеток (int64 view от uint64) и их число в [T - window, T]."""
+    n = len(times)
+    masks = np.zeros(n, dtype=np.uint64)
+    counts = np.zeros(n, dtype=np.int16)
+    if ev_t.size == 0:
+        return masks.view(np.int64), counts
+    ev_cells = xy_to_cell(ev_x, ev_y, cfg).astype(np.uint64)
+    ev_bits = np.uint64(1) << ev_cells
+    hi = np.searchsorted(ev_t, times, side="right")
+    lo = np.searchsorted(ev_t, times - window, side="left")
+    counts = (hi - lo).astype(np.int16)
+    for i in range(n):
+        if hi[i] > lo[i]:
+            masks[i] = np.bitwise_or.reduce(ev_bits[lo[i]:hi[i]])
+    return masks.view(np.int64), counts
 
 
 def _nan_to_marker(values: np.ndarray) -> np.ndarray:
@@ -455,9 +481,11 @@ def build_snapshots(match: MatchEvents,
         _dist_to_landmarks(last_x, last_y, cfg, ("roshan_a", "roshan_b")))
     dist_tormentor = _nan_to_marker(
         _dist_to_landmarks(last_x, last_y, cfg, ("tormentor_a", "tormentor_b")))
+    dist_gate = _nan_to_marker(
+        _dist_to_landmarks(last_x, last_y, cfg, ("gate_a", "gate_b")))
     towers = _towers_timeline(match.buildings, cfg)
     dist_ally, dist_enemy = _nearest_alive_tower(towers, support_team, obs_t, last_x, last_y)
-    ally_t1_alive, enemy_t1_alive, ally_towers_alive, enemy_towers_alive = \
+    ally_t1_alive, enemy_t1_alive, ally_towers_alive, enemy_towers_alive, alive_towers_mask = \
         _alive_tower_counts(towers, support_team, obs_t)
 
     # последнее разрушение башни в 7-минутном окне (<= T)
@@ -537,6 +565,7 @@ def build_snapshots(match: MatchEvents,
     last_death_y = np.full(n, np.nan)
     since_death = np.full(n, -1.0)
     loc_deaths_7m = np.zeros(n, dtype=np.int16)
+    deaths_7m_mask = np.zeros(n, dtype=np.int64)
     if not deaths.empty:
         d_valid = deaths.loc[deaths["x"].notna()].sort_values("time", kind="stable")
         if len(d_valid):
@@ -544,6 +573,7 @@ def build_snapshots(match: MatchEvents,
             dx_arr = d_valid["x"].to_numpy(np.float64)
             dy_arr = d_valid["y"].to_numpy(np.float64)
             deaths_7m_cx, deaths_7m_cy, _ = _window_centroid(dt_arr, dx_arr, dy_arr, obs_t, ctx_win)
+            deaths_7m_mask, _ = _window_cells_mask(dt_arr, dx_arr, dy_arr, obs_t, ctx_win, cfg)
             dpos = np.searchsorted(dt_arr, obs_t, side="right") - 1
             d_ok = dpos >= 0
             dpc = np.clip(dpos, 0, None)
@@ -562,6 +592,20 @@ def build_snapshots(match: MatchEvents,
                 if math.isfinite(last_x[i]):
                     dn7, _, _ = win7.stats(last_x[i], last_y[i], cfg.local_radius)
                     loc_deaths_7m[i] = dn7
+
+    # --- наши активные Observer Wards (live-совместимо: без вражеских obs) ----------
+    our_wards_mask = np.zeros(n, dtype=np.int64)
+    our_wards_active = np.zeros(n, dtype=np.int16)
+    if match.our_obs is not None and not match.our_obs.empty:
+        o_valid = _dedup_obs(match.our_obs)
+        o_valid = o_valid.loc[o_valid["x"].notna() & o_valid["y"].notna()].sort_values("time", kind="stable")
+        if len(o_valid):
+            our_wards_mask, our_wards_active = _window_cells_mask(
+                o_valid["time"].to_numpy(np.float64),
+                o_valid["x"].to_numpy(np.float64),
+                o_valid["y"].to_numpy(np.float64),
+                obs_t, cfg.obs_lifetime_seconds, cfg,
+            )
 
     # --- покупки вардов саппортом (прокси obs_in_inventory) -------------------------
     bought60 = np.zeros(n)
@@ -625,12 +669,14 @@ def build_snapshots(match: MatchEvents,
         "enemy_team_cy_7m": _nan_to_marker(enemy_cy_7m),
         "dist_roshan": dist_roshan,
         "dist_tormentor": dist_tormentor,
+        "dist_nearest_gate": dist_gate,
         "dist_nearest_ally_tower": dist_ally.astype(np.float32),
         "dist_nearest_enemy_tower": dist_enemy.astype(np.float32),
         "ally_t1_alive": ally_t1_alive,
         "enemy_t1_alive": enemy_t1_alive,
         "ally_towers_alive": ally_towers_alive,
         "enemy_towers_alive": enemy_towers_alive,
+        "alive_towers_mask": alive_towers_mask,
         "last_tower_kill_x": _nan_to_marker(last_tk_x),
         "last_tower_kill_y": _nan_to_marker(last_tk_y),
         "time_since_tower_kill": since_tk.astype(np.float32),
@@ -642,9 +688,12 @@ def build_snapshots(match: MatchEvents,
         "local_deaths_7m": loc_deaths_7m,
         "deaths_7m_cx": _nan_to_marker(deaths_7m_cx),
         "deaths_7m_cy": _nan_to_marker(deaths_7m_cy),
+        "deaths_7m_cells_mask": deaths_7m_mask,
         "last_death_x": _nan_to_marker(last_death_x),
         "last_death_y": _nan_to_marker(last_death_y),
         "time_since_last_death": since_death.astype(np.float32),
+        "our_wards_active": our_wards_active,
+        "our_wards_cells_mask": our_wards_mask,
         "obs_bought_60s": bought60.astype(np.int8),
         "obs_bought_120s": bought120.astype(np.int8),
         "time_since_obs_buy": since_buy.astype(np.float32),

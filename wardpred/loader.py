@@ -47,6 +47,7 @@ class MatchEvents:
     deaths: pd.DataFrame      # time, slot(victim; -1 если неизвестен), x, y
     obs: pd.DataFrame         # time, slot, x, y — установки Observer Wards
     buildings: pd.DataFrame   # time, slot, name, x, y, team — разрушения строений
+    our_obs: Optional[pd.DataFrame] = None  # time, slot, x, y — наши Observer Wards (live-совместимо)
 
 
 _INTERVAL_COLS = ["time", "slot", "x", "y", "gold", "net_worth", "xp", "hero_id", "visible"]

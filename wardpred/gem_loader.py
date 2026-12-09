@@ -158,17 +158,21 @@ def match_to_events(match, match_id: str,
         intervals = intervals.sort_values("time", kind="stable").reset_index(drop=True)
 
         obs_rows = []
+        our_obs_rows = []
         for w in match.wards:
-            if w.ward_type != "observer" or w.team != (5 - observing):
+            if w.ward_type != "observer" or not (0 <= w.player_id <= 9):
                 continue
-            if not (0 <= w.player_id <= 9):
-                continue
-            obs_rows.append((game_time(w.tick), w.player_id,
-                             w.x - GEM_COORD_OFFSET, w.y - GEM_COORD_OFFSET))
+            row = (game_time(w.tick), w.player_id,
+                   w.x - GEM_COORD_OFFSET, w.y - GEM_COORD_OFFSET)
+            if w.team == (5 - observing):
+                obs_rows.append(row)
+            elif w.team == observing:
+                our_obs_rows.append(row)
         obs = pd.DataFrame(obs_rows, columns=_OBS_COLS)
         if obs.empty:
             continue  # перспектива без целевых событий бесполезна
+        our_obs = pd.DataFrame(our_obs_rows, columns=_OBS_COLS)
 
         result.append(MatchEvents(match_id, intervals, purchases.copy(),
-                                  deaths.copy(), obs, buildings.copy()))
+                                  deaths.copy(), obs, buildings.copy(), our_obs))
     return result

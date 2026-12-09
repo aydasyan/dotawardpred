@@ -14,6 +14,7 @@ class WardConfig:
     window_seconds: float = 60.0          # основное короткое окно Δt
     long_window_seconds: float = 120.0    # расширенное окно (покупки вардов)
     context_window_seconds: float = 420.0 # контекстное окно 7 минут (жизнь obs = 6 мин)
+    obs_lifetime_seconds: float = 360.0   # длительность жизни Observer Ward (6 мин)
     local_radius: float = 1500.0          # радиус «локальной активности», world units
     max_time_unseen: float = 600.0        # ограничение сверху для time_unseen
     velocity_window: float = 15.0         # окно оценки вектора движения (vx, vy), сек
