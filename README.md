@@ -1,22 +1,22 @@
 # DotaWardPrediction
 
-ML-пайплайн для **прогнозирования зон установки Observer Ward в Dota 2 на основе контекстных данных последних 7 минут (420 с)**: из событий матча на момент `T` собирается снимок признаков (52 признака, 49 в режиме `--live-only`), а Spatial `QuerySoftMax` модель (`CatBoostRanker`) оценивает каждую из 64 ячеек сетки 8×8 с учётом прямой геометрии и out-of-fold пространственных приоров. Вероятности преобразуются в нормированную тепловую карту 8×8 (Gaussian blur) для последующего отображения в UI.
+ML-пайплайн для **прогнозирования зон установки Observer Ward в Dota 2 на основе контекстных данных последних 7 минут (420 с)**: из событий матча на момент `T` собирается снимок признаков (57 признаков, 54 в режиме `--live-only`), а Spatial `QuerySoftMax` модель (`CatBoostRanker` или 3-модельный ансамбль `--ensemble`) оценивает каждую из 64 ячеек сетки 8×8 с учётом прямой геометрии, Twin Gates, живых башен, 8×8 карт наших вардов/смертей и out-of-fold пространственных приоров. Вероятности преобразуются в нормированную тепловую карту 8×8 (Gaussian blur) для последующего отображения в UI.
 
 Это исследовательский каркас обучения и inference-функций, а не готовый сервис. UI, HTTP/API, live-интеграции и развёртывания нет.
 
 ## Что уже работает
 
 - Загрузка реальных реплеев Dota 2 (`.dem`) через [gem-dota](https://pypi.org/project/gem-dota/) с **честным туманом войны** — колонка видимости заполняется authoritative-событиями из самого реплея, симуляция не нужна.
-- Автоматический сбор и кэширование реплеев (`collect_dataset.py`, `cache_parse.py`) — OpenDota API → `.dem` → `.json.gz` кэш (gzip сжимает ~150 МБ JSON до ~5 МБ); парсинг занимает 1,5–3 минуты на матч, кэш грузится за ~30 секунд.
-- A/B-эксперименты (`experiments.py`) и post-hoc разбор ошибок (`analyze_errors.py`).
-- **Контекст последних 7 минут (420 с)** — 52 признака на каждый снэпшот (49 в `--live-only`): экономика, последняя видимая и экстраполированная позиция вардера (`last_cell`/`proj_cell`), вектор движения за 15 с (`vx_15s`/`vy_15s`), 7-минутный центроид и доля видимости вардера, центроиды нашей команды (100% видимы без утечки) и видимых врагов, 7-минутный центроид и счётчики смертей, статус живых башен T1–T3 и последнее разрушение башни, дистанции до Рошана/Мучителей, покупки вардов (replay-only).
-- **Spatial `QuerySoftMax` Ranker** (`--model-type spatial`, по умолчанию): вместо 64 независимых классификаторов одна модель оценивает все 64 пары `(снэпшот, клетка c)` с прямой геометрией расстояний до 7-минутных центроидов, достижимостью клетки за `time_unseen` и честными out-of-fold приорами. Доступен также прежний `--model-type multiclass`.
+- Автоматический сбор и кэширование реплеев (`collect_dataset.py`, `cache_parse.py`) — OpenDota API → `.dem` → `.json.gz` кэш (gzip сжимает ~150 МБ JSON до ~5 МБ); инкрементальный per-match кэш признаков в `data/match_cache/<sig>/` (`wardpred/cache.py`).
+- A/B-эксперименты (`experiments.py`, включая `--cv 5`) и post-hoc разбор ошибок (`analyze_errors.py`, поддержка `spatial`, `--ensemble`, `multiclass` и оценки готовых `.cbm`).
+- **Контекст последних 7 минут (420 с)** — 57 признаков на снэпшот (54 в `--live-only`): экономика, последняя видимая и экстраполированная позиция вардера (`last_cell`/`proj_cell`), вектор движения за 15 с (`vx_15s`/`vy_15s`), 7-минутный центроид и доля видимости вардера, центроиды нашей команды (100% видимы без утечки) и видимых врагов, 7-минутный центроид, счётчики и 8×8 карта смертей, наши активные Observer Wards (`our_obs` за 6 мин и их 8×8 маска), статус и битовая маска живых башен T1–T3, дистанции до Рошана/Мучителей/Twin Gates, покупки вардов (replay-only).
+- **Spatial `QuerySoftMax` Ranker и `SpatialWardEnsemble`** (`--model-type spatial`, опция `--ensemble`): одна модель (или ансамбль глубин `d5`/`d6`/`d7`) оценивает все 64 пары `(снэпшот, клетка c)` с прямой геометрией расстояний до 7-минутных центроидов, динамических живых башен на момент `T`, эффективной достижимости через Twin Gates, 3×3 окрестностей наших вардов/смертей и честных out-of-fold приоров. Доступен также прежний `--model-type multiclass`.
 - Отдельный inference-построитель снимков (`build_snapshots`) и CLI `predict.py` для предсказания тепловой карты в произвольный момент игры `T` без привязки к `obs`-событиям.
 - Метрики качества на отложенных матчах: Top-1/Top-3/Top-5, Near-miss (Chebyshev ≤ 1), NLL против трёх baselines (`uniform`, `frequency`, `last_position`), включая разбивку по фазам игры (`early` / `mid` / `late`).
-- Экспортирование координат башен/рошана/мучителей из реплеев (`extract_buildings.py`) — конфиг откалиброван на patch 7.42.
-- Синтетические тесты без внешних данных + сквозная проверка и замеры на реальных про-матчах (98 и 144 матча).
+- Экспортирование координат башен/рошана/мучителей/гейтов из реплеев (`extract_buildings.py`) — конфиг откалиброван на patch **7.41** (целевой патч кампании сбора).
+- Синтетические тесты без внешних данных + сквозная проверка и 5-fold CV на 98 и 144 реальных про-матчах.
 
-**Чего нет:** датасета на 300–500+ матчей (чтобы проверить дальнейший рост на большем объёме), подключения к live-данным (GSI/live-парсер), UI.
+**Чего нет:** 300–500+ матчей кампании 7.41f (для ретрейна под целевой срез ranked 5–6k MMR), подключения к live-данным (GSI/live-парсер), UI.
 
 ## Как устроен проект
 
@@ -28,18 +28,19 @@ wardpred/
   gem_loader.py — .dem/.json реплей -> MatchEvents через gem-dota, 2 перспективы
                   на матч, видимость из реплея
   features.py   — build_snapshots (произвольный T) и build_match_features (вокруг obs)
-  model.py      — CatBoost: веса классов, обучение по матчам, evaluate_quality
-                  (в т.ч. по фазам игры), тепловая карта
-train.py        — CLI обучения: сборка датасета + обучение (--live-only) + метрики
+  cache.py      — инкрементальный per-match кэш признаков (data/match_cache/<sig>/)
+  model.py      — Spatial QuerySoftMax / SpatialWardEnsemble / multiclass,
+                  единый predict_proba_matrix, evaluate_quality (по фазам), тепловая карта
+train.py        — CLI обучения: инкрементальный кэш + --model-type / --ensemble / --live-only
 predict.py      — CLI inference: тепловая карта и Top-K клеток в произвольный момент T
 collect_dataset.py — автоматический сбор: OpenDota API -> .dem -> .json.gz кэш
 cache_parse.py  — пакетный парсинг .dem -> .json.gz кэш
-experiments.py  — A/B-матрица: веса × loss × границы карты (кэш признаков в data/)
-analyze_errors.py — post-hoc разбор ошибок: near-miss, фазы, time_unseen, топ промахов
+experiments.py  — A/B-матрица (multiclass + Spatial + --cv 5) на базе per-match кэша
+analyze_errors.py — post-hoc разбор ошибок (spatial/ensemble/multiclass, --model/--meta)
 extract_buildings.py — entity-экстрактор позиций башен/рошана/мучителей из .dem
 probe_fog.py    — валидация видимости (доля тумана, день/ночь)
 check_gem_adapter.py — сквозная проверка адаптера на реальном реплее
-tests/          — синтетические тесты пайплайна и модели
+tests/          — синтетические тесты пайплайна, масок, кэша, ансамбля и модели
 requirements-lock.txt — закреплённые версии (pip freeze); API gem-dota менялся между версиями
 replays/        — реальные матчи (.json.gz кэши) — только локально (в .gitignore)
 ```
@@ -47,10 +48,10 @@ replays/        — реальные матчи (.json.gz кэши) — толь
 Поток данных:
 
 ```text
-OpenDota API --(collect_dataset.py)-->  .dem --(gem.parse, ~3 мин)-->  .json кэш
-.json --(gem_loader)-->  MatchEvents × 2 перспективы
-MatchEvents --(features)-->  снимки: 21 признак (18 в --live-only) + целевая ячейка (0..63)
-снимки --(train.py)-->  ward_model.cbm + ward_model_meta.json + метрики
+OpenDota API --(collect_dataset.py)-->  .dem --(gem.parse, ~3 мин)-->  .json.gz кэш
+.json.gz --(gem_loader)-->  MatchEvents × 2 перспективы (включая our_obs)
+MatchEvents --(features + cache)-->  снимки: 57 признаков (54 в --live-only) + ячейка (0..63)
+снимки --(train.py)-->  ward_model[_0..2].cbm + ward_model_meta.json + метрики
 модель + снимок --(predict.py / predict_heatmap)-->  тепловая карта 8×8
 ```
 
@@ -101,21 +102,21 @@ py -m venv .venv
 
 ```bat
 .venv\Scripts\python.exe train.py "replays\*.json.gz" --workers 4
-.venv\Scripts\python.exe train.py "replays\*.json.gz" --workers 4 --live-only
+.venv\Scripts\python.exe train.py "replays\*.json.gz" --workers 4 --live-only --ensemble
 ```
 
 На двух матчах обучение запустится, но это только проверка работоспособности — для осмысленной модели нужны сотни матчей (см. TODO).
 
-`train.py` принимает `.jsonl` (старый формат), `.dem` (парсит на лету, медленно), `.json` и `.json.gz` (кэши). Аргументы: `--workers` (процессы для сборки датасета), `--live-only` (исключить replay-only покупки врага), `--model-out`, `--meta-out`.
+`train.py` принимает `.jsonl` (старый формат), `.dem` (парсит на лету, медленно), `.json` и `.json.gz` (кэши), кэшируя признаки поматчево в `data/match_cache/<sig>/`. Аргументы: `--workers` (процессы для сборки), `--rebuild-cache`, `--model-type spatial|multiclass`, `--ensemble` (3-модельный ансамбль `d5`/`d6`/`d7` для `spatial`), `--live-only` (исключить replay-only покупки врага), `--model-out`, `--meta-out`.
 
 ### 2.5. A/B-эксперименты и разбор ошибок
 
 ```bat
-.venv\Scripts\python.exe experiments.py "replays\*.json.gz" --workers 4
-.venv\Scripts\python.exe analyze_errors.py "replays\*.json.gz" --workers 4
+.venv\Scripts\python.exe experiments.py "replays\*.json.gz" --workers 4 --cv 5
+.venv\Scripts\python.exe analyze_errors.py "replays\*.json.gz" --model ward_model_live.cbm --meta ward_model_live_meta.json
 ```
 
-`experiments.py` прогоняет матрицу «веса классов × loss × границы карты (±6800 vs ±8200)» и печатает Top-1/Top-3 против baselines; собранные признаки кэшируются в `data/features_*.pkl` (флаг `--rebuild` пересобирает). `analyze_errors.py` считает near-miss (промах не дальше соседней клетки), ошибки по фазам и времени невидимости, топ пар «истина → предсказание».
+`experiments.py` прогоняет матрицу `multiclass` (веса × loss) и `Spatial QuerySoftMax` / `Ensemble3` на границах `±6800` vs `±8200` (опция `--cv 5` запускает 5-fold GroupKFold), используя общий инкрементальный кэш в `data/match_cache/`. `analyze_errors.py` поддерживает `spatial`, `SpatialWardEnsemble` и `multiclass` (можно передать `--model` и `--meta` без переобучения), считает near-miss, NLL, ошибки по фазам и времени невидимости, топ промахов.
 
 ### 3. Предсказать тепловую карту (CLI и Python API)
 
@@ -130,19 +131,17 @@ py -m venv .venv
 ```python
 import json
 import numpy as np
-from catboost import CatBoostClassifier
 
 from wardpred import build_snapshots, load_match_gem
-from wardpred.model import predict_heatmap
+from wardpred.model import load_model, predict_heatmap
 
-model = CatBoostClassifier()
-model.load_model("ward_model.cbm")
 with open("ward_model_meta.json", encoding="utf-8") as fh:
     meta = json.load(fh)
+model = load_model("ward_model.cbm", meta)
 
 match = load_match_gem("replays/9097129353.json.gz")[0]
 snap = build_snapshots(match, np.array([900.0]), np.array([9]))
-heatmap = predict_heatmap(model, snap[meta["feature_cols"]])  # массив 8x8, сумма 1
+heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумма 1
 ```
 
 ## Проверки
@@ -202,37 +201,45 @@ heatmap = predict_heatmap(model, snap[meta["feature_cols"]])  # массив 8x8
 
 Значения пишутся в `metrics` JSON-метаданных рядом с моделью. Сохраняйте `.cbm` и метаданные вместе — в JSON записан порядок признаков, нужный для inference.
 
-### Прогресс качества: переход на 7-минутный контекст и Spatial `QuerySoftMax`
+### Прогресс качества: 7-минутный контекст, Spatial `QuerySoftMax` и v4 Ensemble
 
 На одних и тех же **98 реальных про-матчах** (3 843 снэпшота, val **n = 781**, `GroupShuffleSplit(seed=2026)`, карта `±8200`):
 
 | Модель / Baseline | Top-1 | Top-3 | Top-5 | Near (≤1) | NLL | `early` Top-1 | `mid` Top-1 | `late` Top-1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `uniform` | 0.016 | 0.047 | 0.078 | — | 4.159 | — | — | — |
-| `frequency` | 0.040 | 0.104 | — | — | — | 0.038 | 0.061 | 0.023 |
+| `frequency` | 0.050 | 0.132 | 0.200 | — | — | 0.080 | 0.030 | 0.046 |
 | Baseline `last_position` (94%) | 0.169 | — | — | — | — | 0.170 | 0.155 | 0.180 |
 | `multiclass` CatBoost (24 фичи) | 0.143 | 0.333 | — | 0.520 | — | 0.137 | 0.133 | 0.157 |
-| **Spatial `QuerySoftMax` + 7m (`--live-only`)** | **0.234** | **0.448** | **0.535** | **0.574** | **2.760** | **0.175** | **0.250** | **0.262** |
-| **Spatial `QuerySoftMax` + 7m (`full`)** | **0.241** | **0.444** | **0.544** | **0.562** | **2.757** | **0.184** | **0.246** | **0.275** |
+| Spatial `QuerySoftMax` + 7m (v2, `--live-only`) | 0.234 | 0.448 | 0.535 | 0.574 | 2.760 | 0.175 | 0.250 | 0.262 |
+| Spatial `QuerySoftMax` + 7m (v2, `full`) | 0.241 | 0.444 | 0.544 | 0.562 | 2.757 | 0.184 | 0.246 | 0.275 |
+| **Spatial v4 Ensemble3 (`--live-only`, 54 фичи)** | **0.248** | **0.452** | **0.557** | **0.583** | **2.727** | **0.170** | **0.280** | **0.275** |
+| **Spatial v4 Ensemble3 (`full`, 57 фич)** | **0.256** | **0.453** | **0.570** | **0.585** | **2.703** | **0.193** | **0.277** | **0.282** |
 
-Честная проверка **5-fold `GroupKFold`** по всем 98 матчам (`--live-only`):
-- **Top-1:** `0.236 ± 0.024` (фолды 0.203–0.265)
-- **Top-3:** `0.440 ± 0.028` (фолды 0.400–0.484)
-- **Top-5:** `0.545 ± 0.026`
-- **Near (Chebyshev ≤ 1):** `0.566` | **NLL:** `2.731`
+Эволюция по честному **5-fold `GroupKFold`** на всех 98 матчах (v2 → v3: гейты + живые башни + река → v4: `our_obs` + 8×8 карта смертей 7m → `Ensemble3` d5/d6/d7):
 
-По времени невидимости вардера (`full` / `live-only` на `seed=2026`):
-- **0–5 с:** Top-1 **0.564**, Top-3 **0.897–0.909**, Near(≤1) **1.000 (100%)**
-- **5–15 с:** Top-1 **0.263–0.292**, Top-3 **0.474–0.509**, Near(≤1) **0.731–0.749**
-- **15–30 с:** Top-1 **0.104–0.143**, Top-3 **0.266–0.286**, Near(≤1) **0.409–0.422**
-- **30–60 с:** Top-1 **0.094–0.108**, Top-3 **0.209**, Near(≤1) **0.302**
-- **120 с+:** Top-1 **0.156–0.188**, Top-3 **0.344**, Near(≤1) **0.500–0.516**
+| Конфигурация (5-fold CV) | Top-1 | Top-3 | Top-5 | Near (≤1) | NLL |
+|---|---:|---:|---:|---:|---:|
+| v2 Spatial single (`--live-only`) | 0.236 ± 0.024 | 0.440 ± 0.028 | 0.545 | 0.566 | 2.731 |
+| v3 Spatial single (`--live-only`) | 0.245 ± 0.018 | 0.453 ± 0.037 | 0.555 | 0.576 | 2.698 |
+| v3 Spatial Ensemble3 (`--live-only`) | 0.252 ± 0.016 | 0.455 ± 0.032 | 0.556 | **0.583** | 2.689 |
+| v4 Spatial single (`--live-only`) | 0.247 ± 0.024 | 0.453 ± 0.029 | 0.559 | 0.579 | 2.692 |
+| **v4 Spatial Ensemble3 (`--live-only`)** | **0.250 ± 0.020** | **0.454 ± 0.030** | **0.556** | **0.577** | **2.682** |
+| v4 Spatial single (`full`) | 0.251 ± 0.020 | 0.458 ± 0.035 | **0.565** | 0.583 | 2.673 |
+| **v4 Spatial Ensemble3 (`full`)** | **0.256 ± 0.019** | **0.460 ± 0.038** | **0.563** | **0.584** | **2.664** |
+
+По времени невидимости вардера (v4 Ensemble3 `--live-only` на `seed=2026`):
+- **0–5 с:** Top-1 **0.606**, Top-3 **0.903**, Near(≤1) **1.000 (100%)**
+- **5–15 с:** Top-1 **0.251**, Top-3 **0.509**, Near(≤1) **0.754**
+- **15–30 с:** Top-1 **0.117**, Top-3 **0.305**, Near(≤1) **0.390**
+- **30–60 с:** Top-1 **0.144**, Top-3 **0.237**, Near(≤1) **0.367**
+- **120 с+:** Top-1 **0.109**, Top-3 **0.312**, Near(≤1) **0.406**
 
 **Ключевые выводы:**
-1. **Spatial `QuerySoftMax` + OOF-приоры + 7-минутный контекст** подняли Top-1 с `0.143` до **`0.241`** (**+9.8 п.п.**, в 1.69× выше 64-классовой модели) и Top-3 с `0.333` до **`0.444–0.448`** (**+11.5 п.п.**).
-2. **Побеждён `last_position` во всех трёх фазах, включая `early`** (`0.184` vs `0.170` в `early`, `0.246` vs `0.155` в `mid`, `0.275` vs `0.180` в `late`).
-3. **Top-признаки Spatial-модели:** `reach_ratio` (достижимость клетки за `time_unseen`), `dist_our_team` (расстояние от клетки до наших героев — 100% live-признак), `dist_last`, `time_unseen`, `prior_team`, `dist_proj` (экстраполяция движения), `prior_tp`, `dist_warder_7m` (7-минутный центроид вардера).
-4. **Live-совместимость:** отказ от replay-only покупок врага (`--live-only`) даже чуть улучшает **Top-3 (`0.448` vs `0.444`)** и **Near (`0.574` vs `0.562`)** при минимальной разнице по Top-1 (`0.234` vs `0.241`).
+1. **Spatial `QuerySoftMax` + 7m контекст + v4 геометрия + ансамбль** подняли Top-1 с `0.143` до **`0.256`** (**+11.3 п.п.**, в 1.79× выше 64-классовой модели и в **16×** выше случайного угадывания), Top-3 с `0.333` до **`0.453–0.460`**, Top-5 до **`0.570`**, Near(≤1) до **`0.585`**, а NLL монотонно снижался на каждой итерации (`2.731 → 2.698 → 2.692 → 2.682` live, `2.664` full).
+2. **Побеждён `last_position` во всех фазах** (`0.193` vs `0.170` в `early`, `0.280` vs `0.155` в `mid`, `0.282` vs `0.180` в `late`), а при недавней видимости (< 5 с) модель даёт **60.6% Top-1 / 90.3% Top-3 / 100% Near(≤1)**.
+3. **Top-признаки Spatial-модели:** `dist_our_team` (расстояние до наших героев), `time_unseen`, `eff_reach_ratio` (достижимость клетки с учётом Twin Gates), `dist_proj` (экстраполяция движения), `reach_ratio`, out-of-fold приоры (`prior_tp`/`prior_trans`), `dist_warder_7m`, `cell_dist_enemy_tower`/`cell_dist_ally_tower` (динамические живые башни).
+4. **Live-совместимость:** `--live-only` ансамбль почти не уступает полному (`0.250` vs `0.256` Top-1, `0.454` vs `0.460` Top-3 на 5-fold CV) и полностью обходится без combatlog-покупок врага.
 
 ### Предыдущий замер: 64-классовый CatBoost на 144 про-матчах (patch 7.42)
 
@@ -287,13 +294,13 @@ heatmap = predict_heatmap(model, snap[meta["feature_cols"]])  # массив 8x8
 - ~~Фильтры сбора матчей~~ — `collect_dataset.py`: источник `public`, окно дат `--since/--until`, MMR `--min/max-rank-tier`, режим `--game-mode/--lobby-type`, авто-запрос парсинга у OpenDota для свежих пабликов (`POST /api/request/{id}` с ретраями), пагинация до 1000 страниц, дедупликация по кэш-файлам.
 - ~~Целевая кампания сбора~~ — зафиксирована в README: окно **1.10–15.11.2026**, патч **7.41f**, MMR **5–6k** (70–79), режим **ranked All Draft** (`game_mode 22` + `lobby_type 7`).
 - ~~Калибровка под 7.41~~ — сравнением дампов 7.41 ↔ 7.42 найдено: в 7.42 мидовые T1/T2 сдвинуты к центру на ~260–360 ед. Конфиг перекалиброван под **7.41** (целевой патч); добавлены **Twin Gates** (`gate_a`/`gate_b`, класс `CDOTA_Unit_Twin_Gate`) и задокументировано чередование двух локаций Терзателя.
+- ~~Инкрементальный кэш признаков~~ — `wardpred/cache.py` (`data/match_cache/<sig>/<match>.pkl`) с сигнатурой `FEATURE_COLS` + `WardConfig`, подключён в `train.py` и `experiments.py`.
+- ~~`dist_nearest_gate` + Spatial v3/v4 + `SpatialWardEnsemble`~~ — добавлены дистанции и эффективная достижимость через Twin Gates (`eff_dist_last`, `eff_reach_ratio`), битовая маска и динамические расстояния до живых башен, геометрия реки/фронтлайна, поток `our_obs` (наши активные варды за 6 мин) и 8×8 карты наших вардов/смертей 7m + 3-модельный ансамбль глубин (`--ensemble`). На 5-fold CV v4 Ensemble3 даёт **Top-1 0.256 / Top-3 0.460 / NLL 2.664** (`--live-only`: **0.250 / 0.454 / NLL 2.682**).
+- ~~Рефакторинг и единый inference API~~ — `predict_proba_matrix` в `wardpred/model.py`, починены `analyze_errors.py` (поддержка `spatial`/`ensemble`/`--model`) и `experiments.py` (`multiclass` + Spatial + `--cv`), убран мёртвый код из `train.py`, гибкий запуск `check_gem_adapter.py`/`probe_fog.py`.
 
 Осталось по приоритету:
 
 1. **Запустить сбор кампании 7.41f** — команда готова (см. «Целевые параметры сбора»): пачки по 100–200 матчей, `--shard i/N` для нескольких ПК. Цель — 300–500+ матчей ranked All Draft Divine 5–6k.
-2. **Инкрементальный кэш признаков** — сейчас `train.py`/`experiments.py` пересобирают признаки из всех кэшей заново (~5 ч на 3000 матчей); нужен per-match кэш с дописыванием, иначе ретрейны на большом датасете станут узким местом.
-3. **Признак `dist_nearest_gate`** — гейты откалиброваны и лежат в конфиге, осталось добавить дистанцию до ближайшего гейта в `features.py` (согласовать с Spatial-архитектурой: 52 признака).
-4. **Дополнительные признаки в Spatial-кандидаты** — динамическое расстояние от клетки `c` до ближайших живых башен на момент `T`, охват карты нашими вардами (из `gem` без утечки), признаки от `assess_point_vision`.
-5. **Ретрейн Spatial-модели на 7.41-датасете** — текущие замеры сделаны на 7.42 про-матчах; после сбора кампании переобучить и сравнить.
-6. **Калибровка под новые патчи** — при смене карты перезапустить `extract_buildings.py <replay.dem>` и сверить координаты в `config.py` (пример расхождения 7.41 ↔ 7.42 задокументирован выше).
-7. **Live-интеграция и UI** — подключение к live-потоку (GSI/парсер) поверх `--live-only` Spatial-модели и отображение тепловой карты 8×8.
+2. **Ретрейн Spatial Ensemble на 7.41-датасете** — текущие замеры сделаны на 98 про-матчах 7.42; после сбора кампании переобучить (`train.py --ensemble --live-only`) и сравнить по 5-fold CV.
+3. **Калибровка под новые патчи** — при смене карты перезапустить `extract_buildings.py <replay.dem>` и сверить координаты в `config.py` (пример расхождения 7.41 ↔ 7.42 задокументирован выше).
+4. **Live-интеграция и UI** — подключение к live-потоку (GSI/парсер) поверх `--live-only` Spatial-модели и отображение тепловой карты 8×8.

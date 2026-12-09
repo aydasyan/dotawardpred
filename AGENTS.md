@@ -11,16 +11,17 @@ DotaWardPrediction — учебный ML-пайплайн на Python для п�
 ## Структура и поток данных
 
 - `wardpred/config.py` — неизменяемый dataclass `WardConfig` и `DEFAULT_CONFIG`: размеры окон, сетка карты, нормализация координат, предметы вардов, фазы дня/ночи, landmarks и позиции башен. Здесь также перечислены поддерживаемые типы combatlog-событий.
-- `wardpred/loader.py` — потоково читает один JSONL-файл матча в `MatchEvents`: пять pandas DataFrame (`intervals`, `purchases`, `deaths`, `obs`, `buildings`). `match_id` равен имени файла без расширения. Используется `orjson`, а при его отсутствии — стандартный `json`.
-- `wardpred/gem_loader.py` — адаптер gem-dota: `.dem` (через `gem.parse`, медленно) или кэш `.json`/`.json.gz` (`gem.to_json`, gzip ~30x) в MatchEvents. Колонка `visible` заполняется authoritative-видимостью реплея (`gem.hero_visibility_at`). Один матч раскрывается в ДВА MatchEvents (по перспективе каждой команды) с ОДИНАКОВЫМ `match_id` — это обязательное условие корректного группового разбиения. Координаты gem (0..32768) переводятся в world units вычитанием 16384 (`GEM_COORD_OFFSET`). Импорт `gem` локальный — пакет опционален для JSONL-пути.
-- `wardpred/features.py` — строит снимки признаков: `build_snapshots` (для произвольных `(time, slot)` без привязки к `obs`, подходит для inference) и `build_match_features` (по одному снимку на каждое дедуплицированное `obs`-событие). Содержит `FEATURE_COLS` (52 признака, включая 7-минутный контекст 420 с: `proj_x`/`proj_y`/`proj_cell`, 7m-центроиды вардера, наших героев, видимых врагов и смертей, живые башни T1–T3 и последнее разрушение башни), `REPLAY_ONLY_FEATURES` (покупки врага), преобразование `xy_to_cell`, rolling-окна и last-known-позиции. Итоговый DataFrame `build_match_features` имеет порядок колонок `FEATURE_COLS + ["cell", "ward_x", "ward_y", "match_id"]`.
-- `wardpred/model.py` — обучение основной Spatial `QuerySoftMax` модели (`CatBoostRanker`, `model_type="spatial"` с out-of-fold пространственными приорами по `match_id` и геометрией до 64 клеток-кандидатов) и опционального 64-классового классификатора (`model_type="multiclass"`), режим `live_only=True`, `load_model`, `predict_heatmap` / `proba_to_heatmap` / `evaluate_quality` (Top-1/3/5, near-miss, NLL, baselines и разбивка `by_phase`).
-- `wardpred/__init__.py` — публично экспортирует конфигурацию, загрузчики, построение признаков (`build_match_features`, `build_snapshots`), `FEATURE_COLS` и `REPLAY_ONLY_FEATURES`; функции модели импортируются из `wardpred.model`.
-- `train.py` — CLI обучения: расширяет glob-пути или читает `--cache` pickle, обучает модель (`--model-type spatial|multiclass`, `--live-only`) и сохраняет артефакты.
-- `predict.py` — CLI inference: строит снэпшот для заданных `--time` и `--slot` через `build_snapshots`, выводит Top-K клеток и ASCII-тепловую карту 8×8 (опционально `--json-out`).
+- `wardpred/loader.py` — потоково читает один JSONL-файл матча в `MatchEvents`: пять основных DataFrame (`intervals`, `purchases`, `deaths`, `obs`, `buildings`) и опциональный `our_obs` (`Optional[pd.DataFrame] = None`). `match_id` равен имени файла без расширения. Используется `orjson`, а при его отсутствии — стандартный `json`.
+- `wardpred/gem_loader.py` — адаптер gem-dota: `.dem` (через `gem.parse`, медленно) или кэш `.json`/`.json.gz` (`gem.to_json`, gzip ~30x) в `MatchEvents` (включая `our_obs` — наши Observer Wards без утечки). Колонка `visible` заполняется authoritative-видимостью реплея (`gem.hero_visibility_at`). Один матч раскрывается в ДВА MatchEvents (по перспективе каждой команды) с ОДИНАКОВЫМ `match_id` — это обязательное условие корректного группового разбиения. Координаты gem (0..32768) переводятся в world units вычитанием 16384 (`GEM_COORD_OFFSET`). Импорт `gem` локальный — пакет опционален для JSONL-пути.
+- `wardpred/features.py` — строит снимки признаков: `build_snapshots` (для произвольных `(time, slot)` без привязки к `obs`, подходит для inference) и `build_match_features` (по одному снимку на каждое дедуплицированное `obs`-событие). Содержит `FEATURE_COLS` (57 признаков: 7-минутный контекст 420 с, `proj_x`/`proj_y`/`proj_cell`, 7m-центроиды вардера/наших героев/видимых врагов/смертей, `dist_nearest_gate`, `alive_towers_mask`, `our_wards_active`, 64-битные маски `our_wards_cells_mask` и `deaths_7m_cells_mask` в `uint64`→`int64`), `REPLAY_ONLY_FEATURES` (покупки врага), преобразование `xy_to_cell`, rolling-окна и last-known-позиции. Итоговый DataFrame `build_match_features` имеет порядок колонок `FEATURE_COLS + ["cell", "ward_x", "ward_y", "match_id"]`.
+- `wardpred/cache.py` — инкрементальный per-match кэш признаков `load_or_build_dataset` в `data/match_cache/<sig>/`, где `<sig>` зависит от `FEATURE_COLS` и `WardConfig`.
+- `wardpred/model.py` — обучение основной Spatial `QuerySoftMax` модели (`CatBoostRanker`, `model_type="spatial"` или 3-модельный ансамбль `SpatialWardEnsemble` при `ensemble=True` с out-of-fold приорами по `match_id`, динамическими живыми башнями, Twin Gate reachability и 8×8 масками) и опционального 64-классового классификатора (`model_type="multiclass"`), режим `live_only=True`, единый `predict_proba_matrix`, `load_model`, `predict_heatmap` / `proba_to_heatmap` / `evaluate_quality` (Top-1/3/5, near-miss, NLL, baselines и разбивка `by_phase`).
+- `wardpred/__init__.py` — публично экспортирует конфигурацию, загрузчики, кэш (`load_or_build_dataset`, `config_signature`), построение признаков (`build_match_features`, `build_snapshots`), `FEATURE_COLS` и `REPLAY_ONLY_FEATURES`; функции модели импортируются из `wardpred.model`.
+- `train.py` — CLI обучения: строит/дочитывает инкрементальный кэш (или `--cache` pickle), обучает модель (`--model-type spatial|multiclass`, `--ensemble`, `--live-only`) и сохраняет артефакты.
+- `predict.py` — CLI inference: строит снэпшот для заданных `--time` и `--slot` через `build_snapshots`, поддерживает одиночные и ансамблевые модели через `load_model`, выводит Top-K клеток и ASCII-тепловую карту 8×8 (опционально `--json-out`).
 - `collect_dataset.py` — CLI сбора датасета: OpenDota API (`/api/proMatches`, `/api/parsedMatches` или `/api/publicMatches`) → `gem.fetch_replay` → `.json.gz` кэш (по умолчанию удаляет `.dem` после кэширования). Фильтры списка до скачивания: окно дат `--since/--until`, MMR `--min-rank-tier/--max-rank-tier` (только public, `avg_rank_tier`; 5–6k MMR ≈ 70–79). Дубли не скачиваются: кэш `<match_id>.json[.gz]` проверяется перед скачиванием.
-- `experiments.py` — A/B-матрица качества: веса классов × loss × границы карты (±6800/±8200); кэширует собранные признаки в `data/features_*.pkl` (pickle, без новых зависимостей).
-- `analyze_errors.py` — post-hoc разбор ошибок на валидации: near-miss по Чебышёву, ошибки по фазам и `time_unseen`, топ пар «истина → предсказание».
+- `experiments.py` — A/B-матрица качества (`multiclass` и `Spatial` / `Ensemble3`, границы `±6800`/`±8200`, `--cv` для k-fold GroupKFold) на общем инкрементальном кэше `data/match_cache/`.
+- `analyze_errors.py` — post-hoc разбор ошибок на валидации (`spatial`, `SpatialWardEnsemble`, `multiclass`, либо готовая модель через `--model`/`--meta`): near-miss по Чебышёву, NLL, ошибки по фазам и `time_unseen`, топ пар «истина → предсказание».
 - `tests/test_smoke.py` — синтетический сквозной тест JSONL → загрузка → признаки, без обучения CatBoost.
 - `tests/test_model.py` — синтетический тест весов классов, обучения, предсказания и тепловой карты.
 - `requirements.txt` — единственный файл зависимостей и основной конфигурационный файл окружения.
@@ -50,15 +51,18 @@ python -m pip install -r requirements.txt
 
 Аргументы CLI:
 
-- `matches` — обязательный список локальных файлов матчей или glob-шаблонов;
+- `matches` — список локальных файлов матчей или glob-шаблонов (необязателен при `--cache`);
 - `--workers` — число процессов для сборки датасета, по умолчанию `1`; значения больше `1` включают `ProcessPoolExecutor`;
+- `--rebuild-cache` — принудительно пересобрать per-match кэш признаков в `data/match_cache/`;
+- `--model-type` — `spatial` (по умолчанию) или `multiclass`;
+- `--ensemble` — обучить 3-модельный ансамбль глубин `d5`/`d6`/`d7` (`SpatialWardEnsemble`, файлы `<stem>_0..2.cbm`);
 - `--live-only` — исключить replay-only признаки покупок врага (`REPLAY_ONLY_FEATURES`);
 - `--model-out` — путь CatBoost-модели, по умолчанию `ward_model.cbm`;
 - `--meta-out` — путь JSON-метаданных, по умолчанию `ward_model_meta.json`.
 
 Ошибка обработки одного матча выводится как `[skip]`, а остальные файлы продолжают обрабатываться. Если нет входных путей или ни один матч не дал `obs`-снимков, команда завершается с ошибкой. Метаданные содержат использованные признаки, категориальные колонки, флаг `live_only`, присутствующие классы, `best_iteration` и `metrics` (включая `by_phase`).
 
-Для inference используйте CLI `predict.py <match> --time T --slot S` или программно `wardpred.features.build_snapshots` + `wardpred.model.predict_heatmap(model, X)`.
+Для inference используйте CLI `predict.py <match> --time T --slot S` или программно `wardpred.features.build_snapshots` + `wardpred.model.load_model` + `wardpred.model.predict_heatmap(model, snap, meta=meta)`.
 
 ## Формат данных и модель
 
