@@ -15,9 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardpred.config import DEFAULT_CONFIG
 from wardpred.features import REPLAY_ONLY_FEATURES, xy_to_cell
-from wardpred.model import (TopKAccuracy, build_class_weights, evaluate_quality,
-                            load_model, predict_heatmap, proba_to_heatmap,
-                            save_meta, train_ward_classifier)
+from wardpred.model import (SpatialWardEnsemble, TopKAccuracy,
+                            build_class_weights, evaluate_quality, load_model,
+                            predict_heatmap, predict_proba_matrix,
+                            proba_to_heatmap, save_meta, train_ward_classifier)
 
 
 def _synthetic_dataset(n_matches: int = 4, n_wards_per_match: int = 60,
@@ -62,12 +63,14 @@ def _synthetic_dataset(n_matches: int = 4, n_wards_per_match: int = 60,
             "enemy_team_cy_7m": rng.uniform(-4000, 4000, n),
             "dist_roshan": rng.uniform(0, 8000, n),
             "dist_tormentor": rng.uniform(0, 8000, n),
+            "dist_nearest_gate": rng.uniform(0, 9000, n),
             "dist_nearest_ally_tower": rng.uniform(0, 6000, n),
             "dist_nearest_enemy_tower": rng.uniform(0, 6000, n),
             "ally_t1_alive": rng.integers(0, 4, n).astype(np.int8),
             "enemy_t1_alive": rng.integers(0, 4, n).astype(np.int8),
             "ally_towers_alive": rng.integers(5, 12, n).astype(np.int8),
             "enemy_towers_alive": rng.integers(5, 12, n).astype(np.int8),
+            "alive_towers_mask": np.full(n, (1 << 22) - 1, dtype=np.int32),
             "last_tower_kill_x": np.full(n, -1.0),
             "last_tower_kill_y": np.full(n, -1.0),
             "time_since_tower_kill": np.full(n, -1.0),
@@ -79,9 +82,12 @@ def _synthetic_dataset(n_matches: int = 4, n_wards_per_match: int = 60,
             "local_deaths_7m": rng.integers(0, 6, n).astype(np.int16),
             "deaths_7m_cx": rng.uniform(-4000, 4000, n),
             "deaths_7m_cy": rng.uniform(-4000, 4000, n),
+            "deaths_7m_cells_mask": rng.integers(0, 1 << 30, n, dtype=np.int64),
             "last_death_x": rng.uniform(-4000, 4000, n),
             "last_death_y": rng.uniform(-4000, 4000, n),
             "time_since_last_death": rng.uniform(0, 200, n),
+            "our_wards_active": rng.integers(0, 4, n).astype(np.int16),
+            "our_wards_cells_mask": rng.integers(0, 1 << 30, n, dtype=np.int64),
             "obs_bought_60s": rng.integers(0, 3, n).astype(np.int8),
             "obs_bought_120s": rng.integers(0, 4, n).astype(np.int8),
             "time_since_obs_buy": rng.uniform(0, 200, n),
@@ -205,6 +211,60 @@ def test_live_only_excludes_replay_features():
     assert metrics["n_val"] > 0
 
 
+def test_spatial_ensemble_save_load():
+    """Проверка SpatialWardEnsemble: обучение, сохранение, загрузка и predict_proba_matrix."""
+    import json, tempfile
+    df = _synthetic_dataset()
+    model, meta = train_ward_classifier(
+        df,
+        live_only=True,
+        model_type="spatial",
+        ensemble=True,
+        params_override={
+            "iterations": 20, "depth": 3, "metric_period": 20,
+            "early_stopping_rounds": None,
+        },
+    )
+    assert isinstance(model, SpatialWardEnsemble) and len(model.models) == 3
+    assert meta["ensemble"] is True
+
+    proba1, classes1 = predict_proba_matrix(model, df.iloc[:3], meta=meta)
+    assert proba1.shape == (3, 64) and np.allclose(proba1.sum(axis=1), 1.0, atol=1e-6)
+    heat1 = predict_heatmap(model, df.iloc[[0]], meta=meta)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mp, jp = str(Path(tmp) / "ens.cbm"), str(Path(tmp) / "ens_meta.json")
+        meta["ensemble_files"] = model.save_model(mp)
+        save_meta(jp, meta)
+        loaded_meta = json.loads(Path(jp).read_text(encoding="utf-8"))
+        loaded = load_model(mp, loaded_meta)
+        assert isinstance(loaded, SpatialWardEnsemble)
+        proba2, classes2 = predict_proba_matrix(loaded, df.iloc[:3], meta=loaded_meta)
+        assert np.array_equal(classes1, classes2)
+        assert np.allclose(proba1, proba2, atol=1e-6)
+        heat2 = predict_heatmap(loaded, df.iloc[[0]], meta=loaded_meta)
+        assert np.allclose(heat1, heat2, atol=1e-6)
+
+
+def test_multiclass_mode():
+    """Регрессия: model_type='multiclass' работает в train_ward_classifier и evaluate_quality."""
+    df = _synthetic_dataset()
+    model, meta = train_ward_classifier(
+        df,
+        model_type="multiclass",
+        params_override={
+            "iterations": 30, "learning_rate": 0.3, "depth": 4,
+            "min_data_in_leaf": 1, "metric_period": 20,
+            "early_stopping_rounds": None,
+        },
+    )
+    assert meta["model_type"] == "multiclass"
+    metrics = evaluate_quality(model, df, meta=meta)
+    assert metrics["n_val"] > 0
+    proba, classes = predict_proba_matrix(model, df.iloc[:2], meta=meta)
+    assert proba.shape == (2, len(classes))
+
+
 if __name__ == "__main__":
     test_class_weights()
     test_proba_heatmap()
@@ -212,4 +272,6 @@ if __name__ == "__main__":
     test_evaluate_quality()
     test_evaluate_top1_matches_argmax()
     test_live_only_excludes_replay_features()
+    test_spatial_ensemble_save_load()
+    test_multiclass_mode()
     print("MODEL SMOKE OK")

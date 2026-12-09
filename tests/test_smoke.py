@@ -15,11 +15,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from wardpred.cache import load_or_build_dataset
 from wardpred.config import DEFAULT_CONFIG
 from wardpred.features import (FEATURE_COLS, LocalActivityWindow,
                                _prepare_slot_stream,
                                build_match_features, build_snapshots, xy_to_cell)
-from wardpred.loader import load_match
+from wardpred.loader import MatchEvents, load_match
 
 
 def _synthetic_match_file(path: Path, rng: np.random.Generator) -> None:
@@ -205,6 +206,47 @@ def test_build_snapshots_without_obs():
                            train_df[col].to_numpy(np.float64)), f"mismatch in {col}"
 
 
+def test_v4_masks_and_gates():
+    """Проверка dist_nearest_gate, alive_towers_mask и 64-битных масок (включая бит 63)."""
+    import pandas as pd
+    match = test_loader_normalizes_and_dedups()
+    cfg = DEFAULT_CONFIG
+    # Ставим наш вард в клетку 63 (бит 63) в t=100, и ещё один в t=250 (строго > T=120)
+    our_obs = pd.DataFrame([
+        {"time": 100.0, "slot": 0, "x": 8000.0, "y": 8000.0},
+        {"time": 250.0, "slot": 0, "x": -8000.0, "y": -8000.0},
+    ])
+    m = MatchEvents(match.match_id, match.intervals, match.purchases,
+                    match.deaths, match.obs, match.buildings, our_obs=our_obs)
+    snap = build_snapshots(m, np.array([120.0]), np.array([7]), cfg)
+    row = snap.iloc[0]
+    assert float(row["dist_nearest_gate"]) >= 0.0
+    assert int(row["alive_towers_mask"]) > 0
+    assert int(row["our_wards_active"]) == 1   # вард в t=250 не должен попасть в t=120
+    our_mask = np.uint64(np.int64(row["our_wards_cells_mask"]))
+    assert bool(our_mask & (np.uint64(1) << np.uint64(63)))
+    assert not bool(our_mask & np.uint64(1))
+    d_mask = np.uint64(np.int64(row["deaths_7m_cells_mask"]))
+    assert d_mask != np.uint64(0)
+    assert not snap[FEATURE_COLS].isna().any().any()
+
+
+def test_incremental_cache():
+    """Проверка per-match кэша: дописывание нового матча без пересборки старых."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        m1 = tmp_path / "m1.jsonl"
+        m2 = tmp_path / "m2.jsonl"
+        cache_dir = tmp_path / "cache"
+        _synthetic_match_file(m1, np.random.default_rng(1))
+        _synthetic_match_file(m2, np.random.default_rng(2))
+
+        ds1 = load_or_build_dataset([str(m1)], DEFAULT_CONFIG, cache_root=str(cache_dir), verbose=False)
+        assert len(ds1) == 2
+        ds2 = load_or_build_dataset([str(m1), str(m2)], DEFAULT_CONFIG, cache_root=str(cache_dir), verbose=False)
+        assert len(ds2) == 4 and ds2["match_id"].nunique() == 2
+
+
 if __name__ == "__main__":
     import warnings
     warnings.filterwarnings("ignore", message=".*флаг 'visible'.*")
@@ -214,5 +256,7 @@ if __name__ == "__main__":
     test_spatial_features()
     test_spatial_features_unknown_position()
     test_build_snapshots_without_obs()
+    test_v4_masks_and_gates()
+    test_incremental_cache()
     df = test_features_snapshot()
     print("SMOKE OK:", len(df), "снэпшотов,", df['cell'].nunique(), "клеток")
