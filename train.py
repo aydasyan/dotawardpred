@@ -82,6 +82,13 @@ def main() -> int:
                   f"NLL: {metrics.get('nll', float('nan')):.3f} | "
                   f"Brier: {metrics.get('brier', float('nan')):.3f} | "
                   f"ECE: {metrics.get('ece', float('nan')):.4f}")
+        if "mrr" in metrics:
+            dist_str = (f" | Ср. ошибка: {metrics['mean_cheb_err']:.2f} кл. "
+                        f"({metrics['mean_dist_units']:.0f} u)"
+                        if "mean_dist_units" in metrics else
+                        f" | Ср. ошибка: {metrics.get('mean_cheb_err', float('nan')):.2f} кл.")
+            print(f"  Ранжирование: MRR {metrics['mrr']:.3f} | "
+                  f"NDCG@3 {metrics['ndcg3']:.3f} | NDCG@5 {metrics['ndcg5']:.3f}{dist_str}")
         if "last_position_top1" in metrics:
             print(f"  Baseline 'клетка последней позиции': "
                   f"{metrics['last_position_top1']:.3f} "

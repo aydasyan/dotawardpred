@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+import warnings
 from dataclasses import replace
 from typing import List, Optional
 
@@ -20,8 +21,10 @@ import pandas as pd
 from catboost import CatBoostRanker, Pool
 from scipy.optimize import minimize_scalar
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
+from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
@@ -137,8 +140,12 @@ def run_simple_baselines(dataset: pd.DataFrame, cfg: WardConfig, seed: int = 202
         onehot[np.arange(len(yt_va)), yt_va] = 1.0
         brier = float(np.sum((proba - onehot) ** 2, axis=1).mean())
         ece = _expected_calibration_error(proba, yt_va)
+        ranks = np.where(ord_ == yt_va[:, None])[1] + 1
+        mrr = float((1.0 / ranks).mean())
+        ndcg5 = float(np.where(ranks <= 5, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
         print(f"  {name:30s} Top-1 {h1:.3f} | Top-3 {h3:.3f} | Top-5 {h5:.3f} | "
-              f"Near {near:.3f} | NLL {nll:.3f} | Brier {brier:.3f} | ECE {ece:.4f} | {dt:4.1f} с")
+              f"Near {near:.3f} | MRR {mrr:.3f} | NDCG@5 {ndcg5:.3f} | "
+              f"NLL {nll:.3f} | Brier {brier:.3f} | ECE {ece:.4f} | {dt:4.1f} с", flush=True)
 
     _print_row("Baseline: prior_trans", val_mats[3], 0.0)
 
@@ -167,6 +174,26 @@ def run_simple_baselines(dataset: pd.DataFrame, cfg: WardConfig, seed: int = 202
     hgb.fit(X_tr, y_tr)
     hgb_sc = hgb.decision_function(X_va).reshape(len(va_df), N_CELLS)
     _print_row("HistGradientBoosting", _softmax_rows(hgb_sc), time.monotonic() - t0)
+
+    t0 = time.monotonic()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=ConvergenceWarning)
+        mlp = make_pipeline(
+            StandardScaler(),
+            MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=20,
+                          batch_size=2048, early_stopping=True, random_state=seed),
+        )
+        mlp.fit(X_tr, y_tr)
+    mlp_tr_p = np.clip(mlp.predict_proba(X_tr)[:, 1], 1e-9, 1.0 - 1e-9)
+    mlp_tr_sc = np.log(mlp_tr_p / (1.0 - mlp_tr_p)).reshape(len(tr_df), N_CELLS)
+    mlp_va_p = np.clip(mlp.predict_proba(X_va)[:, 1], 1e-9, 1.0 - 1e-9)
+    mlp_va_sc = np.log(mlp_va_p / (1.0 - mlp_va_p)).reshape(len(va_df), N_CELLS)
+    res_mlp = minimize_scalar(
+        lambda T: -np.log(np.clip(_softmax_rows(mlp_tr_sc / T)[np.arange(len(yt_tr)), yt_tr], 1e-9, 1.0)).mean(),
+        bounds=(0.1, 10.0), method="bounded",
+    )
+    _print_row(f"MLP (64,32) (T={res_mlp.x:.2f})", _softmax_rows(mlp_va_sc / res_mlp.x),
+               time.monotonic() - t0)
 
 
 def run_spatial_cv(dataset: pd.DataFrame, cfg: WardConfig, n_splits: int = 5,
@@ -217,23 +244,29 @@ def run_spatial_cv(dataset: pd.DataFrame, cfg: WardConfig, n_splits: int = 5,
             proba = _softmax_rows(idx_arr)
             nll = float(-np.log(np.clip(proba[np.arange(len(yt_v)), yt_v], 1e-9, 1.0)).mean())
             ece = _expected_calibration_error(proba, yt_v)
-            target_list.append((h1, h3, h5, near, nll, ece))
+            ranks = np.where(ord_ == yt_v[:, None])[1] + 1
+            mrr = float((1.0 / ranks).mean())
+            ndcg5 = float(np.where(ranks <= 5, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
+            target_list.append((h1, h3, h5, near, nll, ece, mrr, ndcg5))
         s, e = single_res[-1], ens_res[-1]
         print(f"  Fold {fold} ({time.monotonic() - t0:.0f}с) | single: T1={s[0]:.3f} T3={s[1]:.3f} "
-              f"Near={s[3]:.3f} NLL={s[4]:.3f} ECE={s[5]:.4f} | ens3: T1={e[0]:.3f} T3={e[1]:.3f} "
-              f"Near={e[3]:.3f} NLL={e[4]:.3f} ECE={e[5]:.4f}")
+              f"Near={s[3]:.3f} MRR={s[6]:.3f} N5={s[7]:.3f} NLL={s[4]:.3f} ECE={s[5]:.4f} | "
+              f"ens3: T1={e[0]:.3f} T3={e[1]:.3f} Near={e[3]:.3f} MRR={e[6]:.3f} N5={e[7]:.3f} "
+              f"NLL={e[4]:.3f} ECE={e[5]:.4f}", flush=True)
 
     if not single_res:
         print("  Нет выбранных фолдов для расчёта")
         return
     sr, er = np.array(single_res), np.array(ens_res)
-    print(f"  Общее время CV: {time.monotonic() - t_cv:.1f} с")
+    print(f"  Общее время CV: {time.monotonic() - t_cv:.1f} с", flush=True)
     print(f"  MEAN SINGLE: Top-1 {sr[:,0].mean():.3f}±{sr[:,0].std():.3f} | "
           f"Top-3 {sr[:,1].mean():.3f}±{sr[:,1].std():.3f} | Top-5 {sr[:,2].mean():.3f} | "
-          f"Near {sr[:,3].mean():.3f} | NLL {sr[:,4].mean():.3f} | ECE {sr[:,5].mean():.4f}")
+          f"Near {sr[:,3].mean():.3f} | MRR {sr[:,6].mean():.3f} | NDCG@5 {sr[:,7].mean():.3f} | "
+          f"NLL {sr[:,4].mean():.3f} | ECE {sr[:,5].mean():.4f}", flush=True)
     print(f"  MEAN ENS-3 : Top-1 {er[:,0].mean():.3f}±{er[:,0].std():.3f} | "
           f"Top-3 {er[:,1].mean():.3f}±{er[:,1].std():.3f} | Top-5 {er[:,2].mean():.3f} | "
-          f"Near {er[:,3].mean():.3f} | NLL {er[:,4].mean():.3f} | ECE {er[:,5].mean():.4f}")
+          f"Near {er[:,3].mean():.3f} | MRR {er[:,6].mean():.3f} | NDCG@5 {er[:,7].mean():.3f} | "
+          f"NLL {er[:,4].mean():.3f} | ECE {er[:,5].mean():.4f}", flush=True)
 
 
 def main() -> int:

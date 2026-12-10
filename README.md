@@ -8,11 +8,11 @@ ML-пайплайн для **прогнозирования зон устано�
 
 - Загрузка реальных реплеев Dota 2 (`.dem`) через [gem-dota](https://pypi.org/project/gem-dota/) с **честным туманом войны** — колонка видимости заполняется authoritative-событиями из самого реплея, симуляция не нужна.
 - Автоматический сбор и кэширование реплеев (`collect_dataset.py`, `cache_parse.py`) — OpenDota API → `.dem` → `.json.gz` кэш (gzip сжимает ~150 МБ JSON до ~5 МБ); инкрементальный per-match кэш признаков в `data/match_cache/<sig>/` (`wardpred/cache.py`).
-- A/B-эксперименты и сравнение простых моделей (`experiments.py`: `--baselines`, `--cv 5`, `--folds`) и post-hoc разбор ошибок (`analyze_errors.py`, поддержка `spatial`, `--ensemble`, `multiclass`, калибровки `Brier`/`ECE` и готовых `.cbm`).
+- A/B-эксперименты, сравнение простых моделей (`experiments.py`: `--baselines`, `--cv 5`, `--folds`), post-hoc разбор ошибок (`analyze_errors.py`: `spatial`, `--ensemble`, `multiclass`, `MRR`/`NDCG@5`, `Brier`/`ECE`) и автогенерация полного аналитического отчёта (`report.py` → `reports/report_summary.md` + 8 PNG-графиков).
 - **Контекст последних 7 минут (420 с)** — 54 live-совместимых признака на снэпшот (59 кандидат-признаков): экономика, последняя видимая и экстраполированная позиция вардера (`last_cell`/`proj_cell`), вектор движения за 15 с (`vx_15s`/`vy_15s`), 7-минутный центроид и доля видимости вардера, центроиды нашей команды (100% видимы без утечки) и видимых врагов, 7-минутный центроид, счётчики и 8×8 карта смертей, наши активные Observer Wards (`our_obs` за 6 мин и их 8×8 маска), статус и битовая маска живых башен T1–T3, дистанции до Рошана/Мучителей/Twin Gates (без replay-only покупок врага).
 - **Быстрый Spatial `QuerySoftMax` Ranker и `SpatialWardEnsemble`** (`--model-type spatial`, опция `--ensemble`): `CatBoostRanker` (`leaf_estimation_method="Newton"`, `leaf_estimation_iterations=2`, `border_count=128`, `rsm=0.5`, `iterations=2000` — ускорение ~11×) оценивает все 64 пары `(снэпшот, клетка c)` с прямой геометрией расстояний до 7-минутных центроидов, динамических живых башен на момент `T`, эффективной достижимости через Twin Gates, 3×3 окрестностей наших вардов/смертей и честных out-of-fold приоров. Доступен также прежний `--model-type multiclass`.
 - Отдельный inference-построитель снимков (`build_snapshots`) и CLI `predict.py` для предсказания тепловой карты в произвольный момент игры `T` без привязки к `obs`-событиям.
-- Метрики качества и калибровки на отложенных матчах: Top-1/Top-3/Top-5, Near-miss (Chebyshev ≤ 1), NLL, Brier score, ECE и важность признаков (`top_features`) против базовых и простых ML-моделей (`uniform`, `frequency`, `last_position`, `prior_trans`, `LogisticRegression`, `DecisionTree`, `HistGradientBoosting`), включая разбивку по фазам игры (`early` / `mid` / `late`).
+- Метрики качества, ранжирования и калибровки на отложенных матчах: Top-1/Top-3/Top-5, Near-miss (Chebyshev ≤ 1), MRR, NDCG@3/5, средняя ошибка (Чебышёв и world units), NLL, Brier score, ECE, строгий 3-частный split (70%/15%/15% без подглядывания в Test), TreeSHAP, Ablation Study и Data Scaling против 8 baseline-подходов (`uniform`, `frequency`, `last_position`, `prior_trans`, `LogisticRegression`, `DecisionTree`, `MLP (64,32)`, `HistGradientBoosting`), включая разбивку по фазам игры (`early` / `mid` / `late`).
 - Экспортирование координат башен/рошана/мучителей/гейтов из реплеев (`extract_buildings.py`) — конфиг откалиброван на patch **7.41**.
 - Синтетические тесты без внешних данных + сквозная проверка и 5-fold CV на **423 матчах patch 7.41f** (14 562 снэпшота, Divine 5–6k MMR), а также исторические замеры на 98 и 144 про-матчах 7.42.
 
@@ -35,8 +35,10 @@ train.py        — CLI обучения: инкрементальный кэш 
 predict.py      — CLI inference: тепловая карта и Top-K клеток в произвольный момент T
 collect_dataset.py — автоматический сбор: OpenDota API -> .dem -> .json.gz кэш
 cache_parse.py  — пакетный парсинг .dem -> .json.gz кэш
-experiments.py  — A/B-матрица (multiclass + Spatial + --cv 5 + --folds) на базе per-match кэша
+experiments.py  — A/B-матрица (multiclass + Spatial + --baselines + --cv 5 + --folds) на базе per-match кэша
 analyze_errors.py — post-hoc разбор ошибок (spatial/ensemble/multiclass, --model/--meta)
+report.py       — автогенерация аналитического отчёта (8 графиков PNG, TreeSHAP, Ablation, Data Scaling, 3-way split)
+reports/        — сгенерированные графики (01_learning_curves.png .. 08_sample_heatmaps.png), report_summary.md, report_metrics.json
 extract_buildings.py — entity-экстрактор позиций башен/рошана/мучителей из .dem
 probe_fog.py    — валидация видимости (доля тумана, день/ночь)
 check_gem_adapter.py — сквозная проверка адаптера на реальном реплее
@@ -207,10 +209,12 @@ heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумм�
 
 - **Top-1 / Top-3 / Top-5** — доля снэпшотов, где истинная клетка попала в топ-K вероятностей модели;
 - **Near (Chebyshev ≤ 1)** — доля снэпшотов, где клетка #1 совпала или оказалась в соседней клетке (до 1 шага);
+- **MRR / NDCG@3 / NDCG@5** — ранжирующие метрики положения истинной клетки в отсортированном прогнозе;
+- **Средняя ошибка (`mean_cheb_err`, `mean_dist_units`)** — среднее расстояние от центра предсказанной топ-1 клетки до истинного варда (по всей выборке `1.09 кл. / 2704 u`; отдельно по промахам в `analyze_errors.py` — `1.80` клетки по Чебышёву);
 - **NLL / Brier / ECE** — качество вероятностного распределения и калибровка (Expected Calibration Error);
 - **frequency / uniform / last_position** — базовые ориентиры (топ частых клеток train, случайное 1/64, клетка последней видимой позиции).
 
-Значения и топ-15 признаков (`top_features`) пишутся в JSON-метаданные рядом с моделью. Сохраняйте `.cbm` и метаданные вместе — в JSON записан порядок признаков и приоры, нужные для inference.
+Значения и топ-15 признаков (`top_features`) плюс кривые обучения (`eval_curves`) пишутся в JSON-метаданные рядом с моделью. Сохраняйте `.cbm` и метаданные вместе — в JSON записан порядок признаков и приоры, нужные для inference.
 
 ### Итоговые результаты на кампании 7.41f (423 матча, Divine 5–6k MMR, ranked All Draft)
 
@@ -218,23 +222,35 @@ heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумм�
 
 #### Сравнение эвристик, простых ML-моделей и Spatial `QuerySoftMax` (`n_val = 3 011`)
 
-| Модель / Baseline | Top-1 | Top-3 | Top-5 | Near (≤1) | NLL | Brier | ECE | Время |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `uniform` | 0.016 | 0.047 | 0.078 | — | 4.159 | — | — | — |
-| `frequency` (частые клетки) | 0.063 | 0.186 | 0.291 | — | — | — | — | — |
-| Baseline `last_position` (94%) | 0.248 | — | — | — | — | — | — | — |
-| `prior_trans` (статистика переходов) | 0.286 | 0.510 | 0.618 | 0.666 | 2.791 | 0.864 | **0.0146** | 0.0 с |
-| `LogisticRegression` (T=1.10) | 0.330 | 0.562 | 0.674 | 0.687 | 2.406 | 0.795 | 0.0562 | 3.3 с |
-| `DecisionTreeClassifier` (`max_depth=7`) | 0.337 | 0.573 | 0.682 | 0.656 | 2.315 | 0.759 | 0.0169 | 14.5 с |
-| `HistGradientBoosting` (sklearn) | 0.386 | **0.638** | 0.735 | 0.715 | 2.073 | 0.727 | 0.0451 | 25.5 с |
-| **`SpatialWardEnsemble` (CatBoost d5/d6/d7)** | **0.398** | 0.636 | **0.741** | **0.727** | **2.045** | **0.716** | 0.0280 | 688.8 с |
+| Модель / Baseline | Top-1 | Top-3 | Top-5 | Near (≤1) | MRR | NDCG@5 | NLL | Brier | ECE | Время |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Uniform (1/64)`* | 0.000 | 0.008 | 0.028 | 0.007 | 0.048 | 0.012 | 4.159 | 0.984 | 0.0156 | 0.0 с |
+| `Frequency (train)` | 0.063 | 0.186 | 0.291 | 0.337 | 0.188 | 0.175 | 3.705 | 0.967 | **0.0016** | 0.0 с |
+| `Last Position` (heuristic) | 0.242 | 0.257 | 0.285 | 0.681 | 0.286 | 0.263 | 6.720 | 1.462 | 0.7063 | 0.0 с |
+| `Prior Trans` (stats) | 0.286 | 0.510 | 0.618 | 0.666 | 0.440 | 0.460 | 2.791 | 0.864 | 0.0146 | 0.0 с |
+| `LogisticRegression` | 0.330 | 0.562 | 0.674 | 0.687 | 0.486 | 0.510 | 2.406 | 0.795 | 0.0562 | 3.2 с |
+| `DecisionTree` (d=7) | 0.337 | 0.573 | 0.682 | 0.656 | 0.492 | 0.519 | 2.315 | 0.759 | 0.0169 | 14.9 с |
+| `MLP (64,32)` NeuralNet | 0.362 | 0.621 | 0.730 | 0.720 | 0.525 | 0.558 | 2.164 | 0.758 | 0.0539 | 34.3 с |
+| `HistGradientBoosting` | 0.386 | **0.638** | 0.735 | 0.715 | 0.542 | 0.572 | 2.073 | 0.727 | 0.0451 | 25.4 с |
+| `Spatial Single` (d6) | 0.396 | 0.633 | **0.743** | **0.728** | 0.548 | 0.578 | 2.052 | 0.717 | 0.0251 | 164.6 с |
+| **`Spatial Ensemble3` (ours)** | **0.398** | 0.636 | 0.741 | 0.727 | **0.550** | **0.580** | **2.045** | **0.716** | 0.0280 | 493.8 с |
+
+*\*Примечание: при равных вероятностях `1/64` детерминированный `argmax` выбирает клетку `c0`, где на тесте `0` вардов (`0.000`), против матожидания случайного угадывания `1/64 = 0.016`. Финальный CLI-запуск `train.py --ensemble` обучился за `505.1 с` (метрики идентичны: Top-1 `0.398`, NDCG@3 `0.536`, NDCG@5 `0.580`, NLL `2.045`).*
+
+#### Строгий 3-частный сплит Train / Early-Stop Val / Untouched Test (70% / 15% / 15%)
+
+Проверка без утечки early stopping в финальную оценку (`Train = 10 137`, `Val ES = 2 107`, `Untouched Test = 2 318` снэпшотов, группировка по `match_id`):
+
+- **Top-1:** `0.403` | **Top-3:** `0.644` | **Top-5:** `0.741` | **Near (≤1):** `0.726`
+- **MRR:** `0.554` | **NDCG@3:** `0.543` | **NDCG@5:** `0.583`
+- **NLL:** `2.047` | **Brier:** `0.713` | **ECE:** `0.0141` | **Средняя ошибка:** `1.08 кл. (2687 u)`
 
 #### Честная 5-fold `GroupKFold` кросс-валидация на всех 423 матчах (14 562 снэпшота)
 
-| Конфигурация (5-fold CV) | Top-1 | Top-3 | Top-5 | Near (≤1) | NLL | ECE | Время CV |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `Spatial QuerySoftMax` (Single `d6`) | 0.402 ± 0.010 | 0.649 ± 0.010 | 0.749 | 0.730 | 2.006 | 0.0223 | ~14 мин |
-| **`SpatialWardEnsemble` (Ens-3 `d5/d6/d7`)** | **0.405 ± 0.011** | **0.652 ± 0.012** | **0.750** | **0.733** | **1.998** | **0.0213** | 42.4 мин |
+| Конфигурация (5-fold CV) | Top-1 | Top-3 | Top-5 | Near (≤1) | MRR | NDCG@5 | NLL | ECE | Время CV |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Spatial QuerySoftMax` (Single `d6`) | 0.402 ± 0.010 | 0.649 ± 0.010 | 0.749 | 0.730 | 0.557 | 0.587 | 2.006 | 0.0223 | — |
+| **`SpatialWardEnsemble` (Ens-3 `d5/d6/d7`)** | **0.405 ± 0.011** | **0.652 ± 0.012** | **0.750** | **0.733** | **0.559** | **0.589** | **1.998** | **0.0213** | 41.2 мин (`2474.3 с`) |
 
 #### Разбивка по фазам игры и времени невидимости (`seed=2026`, `n = 3 011`)
 
@@ -243,7 +259,7 @@ heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумм�
 - **`mid`** (`n=1091`): Top-1 **0.382** | Top-3 **0.616** | Near(≤1) **0.706** *(против `last_pos 0.236`, `freq 0.050`)*
 - **`late`** (`n=1119`): Top-1 **0.400** | Top-3 **0.618** | Near(≤1) **0.693** *(против `last_pos 0.228`, `freq 0.034`)*
 
-По времени невидимости вардера (`time_unseen`, среднее расстояние ошибки **1.80** клетки):
+По времени невидимости вардера (`time_unseen`, общая ср. ошибка **1.09 кл. / 2704 u**, на промахах **1.80** клетки):
 - **0–5 с** (`n=1015`): Top-1 **0.712**, Top-3 **0.949**, Near(≤1) **0.994**
 - **5–15 с** (`n=732`): Top-1 **0.303**, Top-3 **0.597**, Near(≤1) **0.779**
 - **15–30 с** (`n=500`): Top-1 **0.196**, Top-3 **0.412**, Near(≤1) **0.490**
@@ -251,7 +267,29 @@ heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумм�
 - **60–120 с** (`n=181`): Top-1 **0.171**, Top-3 **0.337**, Near(≤1) **0.425**
 - **120 с+** (`n=215`): Top-1 **0.298**, Top-3 **0.581**, Near(≤1) **0.633** *(стартовые и типовые клифф-варды до первого засвета)*
 
-**Топ-10 признаков по важности (`PredictionValuesChange`):** `eff_reach_ratio` (11.7%), `reach_ratio` (10.6%), `prior_trans` (8.9%), `time_unseen` (7.9%), `log_prior_tp` (5.6%), `log_prior_trans` (5.4%), `dist_proj` (5.2%), `prior_tp` (4.2%), `dist_our_team` (3.9%), `cell_dist_ally_tower` (2.6%).
+**Топ-10 признаков по важности (`PredictionValuesChange` и `TreeSHAP`):**
+- `PredictionValuesChange`: `eff_reach_ratio` (11.7%), `reach_ratio` (10.6%), `prior_trans` (8.9%), `time_unseen` (7.9%), `log_prior_tp` (5.6%), `log_prior_trans` (5.4%), `dist_proj` (5.2%), `prior_tp` (4.2%), `dist_our_team` (3.9%), `cell_dist_ally_tower` (2.6%).
+- `TreeSHAP` (`mean(|SHAP|)`): `eff_reach_ratio` (0.6934), `reach_ratio` (0.3685), `dist_our_team` (0.2175), `log_prior_tp` (0.2115), `prior_tp` (0.1652), `cell_dist_gate` (0.1575), `eff_dist_last` (0.1490), `prior_trans` (0.1416), `dist_proj` (0.1375), `cell_dist_ally_tower` (0.1073).
+
+#### Ablation Study и масштабирование по данным (`Spatial d6`, `1000 iter`, base `Top-1 0.394, NLL 2.066`)
+
+- **Ablation по группам признаков:** удаление OOF-приоров ухудшает `NLL` на `+0.014` (`2.080`), удаление динамических башен — `-0.17 п.п.` Top-1 и `+0.007` NLL, удаление Twin Gates — `+0.003` NLL, удаление вектора движения/проекции — `-0.56 п.п.` Top-1. Удаление `our_obs`/масок (`ΔTop-1 +0.07 п.п., ΔNLL -0.003`) и `7m`-контекста (`ΔTop-1 +0.43 п.п., ΔNLL -0.013`) на 1000 итерациях единичной модели в пределах дисперсии одного сплита (а ансамбль с полными 59 фичами на CV даёт лучший NLL `1.998`).
+- **Data Scaling (50 → 338 обучающих матчей):** на `50` матчах (`1687` снэпшотов) `Top-1 0.365 | NDCG@5 0.548 | NLL 2.197`, на `100` — `0.383 | 0.561 | 2.138`, на `200` — `0.388 | 0.574 | 2.085`, на `300` — `0.397 | 0.576 | 2.068`, на `338` — `0.394 | 0.573 | 2.066` (выход на плато около ~300+ матчей).
+- **Отклонённые гипотезы расширения признаков:**
+  1. Разреженные иерархические OOF-приоры (`phase × last_cell`, `proj_cell`, `hero_id`) + комбинации (`76` фич, Single d6, 1500 iter): `Top-1 0.387 | NLL 2.066` против базы `59` фич `0.396 | 2.057` — отклонено из-за разреженности и переобучения.
+  2. Коллинеарные относительные LTR-признаки внутри запроса и базовые дистанции (`67` фич, Ensemble3, 2000 iter): `Top-1 0.389 | NLL 2.045` против базы `59` фич `0.398 | 2.045` — отклонено, так как делит сплиты GBDT и снижает Top-1 при равном NLL.
+
+#### Аналитический отчёт и визуализация (`reports/`)
+
+Полная сводка сохранена в [reports/report_summary.md](reports/report_summary.md) и [reports/report_metrics.json](reports/report_metrics.json), графики:
+- [01_learning_curves.png](reports/01_learning_curves.png) — кривые обучения train/val loss всех 3 моделей ансамбля;
+- [02_model_comparison.png](reports/02_model_comparison.png) — сравнение 10 моделей по Top-1/Top-3/NDCG@5/NLL;
+- [03_calibration_curve.png](reports/03_calibration_curve.png) — кривые калибровки и Brier/ECE;
+- [04_shap_analysis.png](reports/04_shap_analysis.png) — топ-15 признаков по `TreeSHAP`;
+- [05_ablation_study.png](reports/05_ablation_study.png) — ablation study по группам признаков;
+- [06_data_scaling_curve.png](reports/06_data_scaling_curve.png) — зависимость качества от размера датасета (50→338 матчей);
+- [07_error_analysis.png](reports/07_error_analysis.png) — разбор ошибок по фазам игры и `time_unseen`;
+- [08_sample_heatmaps.png](reports/08_sample_heatmaps.png) — примеры предсказанных тепловых карт 8×8 на тестовой выборке.
 
 ### Предыдущий замер: 98 про-матчей (patch 7.42) — прогресс 7-минутного контекста и ускорения обучения
 
@@ -352,7 +390,8 @@ heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумм�
 - ~~Рефакторинг и единый inference API~~ — `predict_proba_matrix` в `wardpred/model.py`, починены `analyze_errors.py` (поддержка `spatial`/`ensemble`/`--model`) и `experiments.py` (`multiclass` + Spatial + `--cv`), убран мёртвый код из `train.py`, гибкий запуск `check_gem_adapter.py`/`probe_fog.py`.
 - ~~Удаление режима `full` и ускорение алгоритма обучения (~11×)~~ — убраны replay-only покупки врага (`obs_bought_*`, `time_since_obs_buy`) и флаг `--live-only` (остался единый 54-призначный пайплайн), `QuerySoftMax` переведён на `Newton` (`leaf_estimation_iterations=2`, `border_count=128`, `rsm=0.5`), обучение ансамбля ускорено с ~16 мин до **89.9 с**, 5-fold CV — с ~80 мин до **6.9 мин** (`NLL 2.677`); в `experiments.py` добавлены `--skip-matrix` и `--folds` для распределённого CV на 2 ПК.
 - ~~Сбор кампании 7.41f и финальный ретрейн~~ — добавлен `--source explorer` SQL в `collect_dataset.py`, собраны **423/450 матчей** (14 562 снэпшота) ranked All Draft Divine 5–6k MMR; переобучен финальный `SpatialWardEnsemble` (`iterations=2000`): на 5-fold CV **Top-1 0.405±0.011**, **Top-3 0.652±0.012**, **Top-5 0.750**, **Near 0.733**, **NLL 1.998**, **ECE 0.0213**.
-- ~~Сравнение простых моделей, калибровка и важность признаков~~ — добавлены `--baselines` в `experiments.py` (`prior_trans` 0.286, `LogisticRegression` 0.330, `DecisionTree` 0.337, `HistGradientBoosting` 0.386 против `Spatial Ensemble3` 0.398), метрики калибровки (`brier`, `ece`) и сохранение `top_features` в метаданных модели.
+- ~~Сравнение простых моделей, калибровка и важность признаков~~ — добавлены `--baselines` в `experiments.py` (`prior_trans` 0.286, `LogisticRegression` 0.330, `DecisionTree` 0.337, `HistGradientBoosting` 0.386, `MLP (64,32)` 0.362 против `Spatial Ensemble3` 0.398), метрики калибровки (`brier`, `ece`) и сохранение `top_features` в метаданных модели.
+- ~~Аналитический отчёт, ранжирующие метрики, 3-way split, TreeSHAP и Ablation~~ — добавлены `MRR` (`0.559` на CV), `NDCG@3/5` (`0.589` на CV), `mean_cheb_err`/`mean_dist_units`, честный 3-частный split `70/15/15` (`Untouched Test Top-1 0.403, ECE 0.0141`), `eval_curves` в метаданных, нейросетевой baseline `MLP (64,32)`, автоматический генератор отчёта `report.py` (`reports/report_summary.md` + 8 PNG-графиков: кривые обучения, сравнение 10 моделей, калибровка, TreeSHAP, Ablation Study, Data Scaling 50→338 матчей, ошибки, примеры тепловых карт), а также экспериментально проверены и отклонены гипотезы разреженных иерархических OOF-приоров (76 фич) и коллинеарных относительных LTR-признаков (67 фич).
 
 Что можно развивать дальше:
 

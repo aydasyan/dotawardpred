@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wardpred.config import DEFAULT_CONFIG
 from wardpred.features import xy_to_cell
 from wardpred.model import (SPATIAL_PARAMS, SpatialWardEnsemble, TopKAccuracy,
-                            build_class_weights, evaluate_quality, load_model,
+                            build_class_weights, evaluate_3way_split,
+                            evaluate_quality, load_model,
                             predict_heatmap, predict_proba_matrix,
                             proba_to_heatmap, save_meta, train_ward_classifier)
 
@@ -125,6 +126,9 @@ def test_train_and_predict():
     )
     assert meta["model_type"] == "spatial" and "priors" in meta
     assert meta.get("top_features") and len(meta["top_features"]) > 0
+    assert meta.get("eval_curves") and len(meta["eval_curves"]) == 1
+    assert len(meta["eval_curves"][0].get("val", [])) > 0
+    assert len(meta["candidate_cols"]) == 59
     row = df.iloc[[0]]
     heat = predict_heatmap(model, row, meta=meta)
     assert heat.shape == (8, 8)
@@ -159,6 +163,10 @@ def test_evaluate_quality():
     assert metrics["nll"] > 0.0
     assert 0.0 <= metrics["brier"] <= 2.0
     assert 0.0 <= metrics["ece"] <= 1.0
+    assert 0.0 <= metrics["mrr"] <= 1.0
+    assert 0.0 <= metrics["ndcg3"] <= 1.0
+    assert 0.0 <= metrics["ndcg5"] <= 1.0
+    assert metrics["mean_cheb_err"] >= 0.0
     assert abs(metrics["uniform_top1"] - 1 / 64) < 1e-9
     assert metrics["last_position_coverage"] == 1.0
     assert metrics["top1"] <= metrics["top3"] + 1e-12
@@ -227,6 +235,7 @@ def test_spatial_ensemble_save_load():
     assert isinstance(model, SpatialWardEnsemble) and len(model.models) == 3
     assert meta["ensemble"] is True
     assert meta.get("top_features") and len(meta["top_features"]) > 0
+    assert meta.get("eval_curves") and len(meta["eval_curves"]) == 3
 
     proba1, classes1 = predict_proba_matrix(model, df.iloc[:3], meta=meta)
     assert proba1.shape == (3, 64) and np.allclose(proba1.sum(axis=1), 1.0, atol=1e-6)
@@ -265,6 +274,22 @@ def test_multiclass_mode():
     assert proba.shape == (2, len(classes))
 
 
+def test_3way_split():
+    """Проверка строгой 3-частной оценки (Train / Early-Stop Val / Untouched Test)."""
+    df = _synthetic_dataset(n_matches=8, n_wards_per_match=25, seed=21)
+    m = evaluate_3way_split(
+        df,
+        ensemble=False,
+        params_override={
+            "iterations": 15, "depth": 3, "metric_period": 15,
+            "early_stopping_rounds": None,
+        },
+    )
+    assert m["n_train"] > 0 and m["n_val_es"] > 0 and m["n_test"] > 0
+    assert m["n_train"] + m["n_val_es"] + m["n_test"] == len(df)
+    assert 0.0 <= m["top1"] <= 1.0 and 0.0 <= m["ndcg5"] <= 1.0
+
+
 if __name__ == "__main__":
     test_class_weights()
     test_proba_heatmap()
@@ -274,4 +299,5 @@ if __name__ == "__main__":
     test_no_replay_only_features_and_fast_newton()
     test_spatial_ensemble_save_load()
     test_multiclass_mode()
+    test_3way_split()
     print("MODEL SMOKE OK")

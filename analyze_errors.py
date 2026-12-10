@@ -24,7 +24,7 @@ if hasattr(sys.stdout, "reconfigure"):
 from wardpred.cache import load_or_build_dataset
 from wardpred.config import DEFAULT_CONFIG
 from wardpred.features import xy_to_cell
-from wardpred.model import (GRID, _expected_calibration_error,
+from wardpred.model import (GRID, _cell_centers, _expected_calibration_error,
                             fit_spatial_priors, is_spatial_model,
                             load_model, predict_proba_matrix,
                             train_ward_classifier)
@@ -103,6 +103,9 @@ def main() -> int:
     onehot[np.arange(len(yt)), pos_idx] = 1.0
     brier = float(np.sum((proba - onehot) ** 2, axis=1).mean())
     ece = _expected_calibration_error(proba, pos_idx)
+    ranks = np.where(order == pos_idx[:, None])[1] + 1
+    mrr = float((1.0 / ranks).mean())
+    ndcg5 = float(np.where(ranks <= 5, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
 
     lx = val["last_x"].to_numpy(np.float64)
     ly = val["last_y"].to_numpy(np.float64)
@@ -111,10 +114,16 @@ def main() -> int:
 
     print(f"\n=== Ошибки модели (n={len(val)}, type={meta.get('model_type', 'multiclass')}) ===")
     print(f"Top-1: {hit1.mean():.3f} | Top-3: {hit3.mean():.3f} | Top-5: {hit5.mean():.3f} | "
-          f"Near(<=1): {near.mean():.3f} | NLL: {nll:.3f} | Brier: {brier:.3f} | "
-          f"ECE: {ece:.4f} | last_pos: {lp_top1:.3f}")
+          f"Near(<=1): {near.mean():.3f} | MRR: {mrr:.3f} | NDCG@5: {ndcg5:.3f}")
+    print(f"NLL: {nll:.3f} | Brier: {brier:.3f} | ECE: {ece:.4f} | last_pos: {lp_top1:.3f}")
     if (~hit1).any():
-        print(f"Среднее Chebyshev-расстояние ошибки: {cheb[~hit1].mean():.2f} клеток")
+        dist_info = ""
+        if "ward_x" in val.columns and "ward_y" in val.columns:
+            _, _, cx, cy = _cell_centers(cfg)
+            mean_u = float(np.hypot(cx[pred] - val["ward_x"].to_numpy(np.float64),
+                                    cy[pred] - val["ward_y"].to_numpy(np.float64)).mean())
+            dist_info = f" ({mean_u:.0f} u в среднем)"
+        print(f"Среднее Chebyshev-расстояние ошибки: {cheb[~hit1].mean():.2f} клеток{dist_info}")
 
     print("\nПо времени невидимости вардера:")
     bins = [0, 5, 15, 30, 60, 120, 601]

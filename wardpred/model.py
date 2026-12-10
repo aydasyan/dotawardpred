@@ -105,6 +105,10 @@ class SpatialWardEnsemble:
                            dtype=np.float64) for m in self.models]
         return np.mean(imps, axis=0)
 
+    def get_evals_result(self) -> List[dict]:
+        """Истории обучения/валидации по всем моделям ансамбля."""
+        return [m.get_evals_result() for m in self.models]
+
     def save_model(self, path: str) -> List[str]:
         member_paths = _ensemble_member_paths(path, len(self.models))
         for m, mp in zip(self.models, member_paths):
@@ -516,6 +520,40 @@ def _expected_calibration_error(proba: np.ndarray, pos_idx: np.ndarray,
     return float(ece)
 
 
+def _extract_eval_curves(model, step: int = 25) -> List[dict]:
+    """Извлечь кривые train/validation loss для графиков обучения."""
+    members = model.models if isinstance(model, SpatialWardEnsemble) else [model]
+    curves: List[dict] = []
+    for m in members:
+        er = m.get_evals_result() or {}
+        learn_dict = er.get("learn") or {}
+        val_dict = er.get("validation") or {}
+        metric_key = "QuerySoftMax" if "QuerySoftMax" in learn_dict else next(iter(learn_dict), None)
+        if not metric_key:
+            continue
+        learn_vals = learn_dict.get(metric_key, [])
+        val_vals = val_dict.get(metric_key, [])
+        if not learn_vals:
+            continue
+        period = int(m.get_params().get("metric_period") or 1)
+        val_total = len(val_vals)
+        max_iter = (val_total - 1) if val_total > 0 else (len(learn_vals) - 1) * period
+        learn_iters = [min(i * period, max_iter) for i in range(len(learn_vals))]
+        if val_total > 0:
+            val_idx = sorted(set(range(0, val_total, step)) | {val_total - 1})
+            val_sampled = [round(float(val_vals[i]), 5) for i in val_idx]
+        else:
+            val_idx, val_sampled = [], []
+        curves.append({
+            "learn_iters": learn_iters,
+            "learn": [round(float(v), 5) for v in learn_vals],
+            "val_iters": val_idx,
+            "val": val_sampled,
+            "best_iteration": int(m.get_best_iteration()),
+        })
+    return curves
+
+
 def _fit_single_ranker(train_pool: Pool, val_pool: Pool, params: dict) -> CatBoostRanker:
     p = {**params}
     early_stopping = p.pop("early_stopping_rounds", 100)
@@ -574,6 +612,7 @@ def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
             "present_cells": list(range(N_CELLS)),
             "best_iteration": model.get_best_iteration(),
             "top_features": _top_feature_importances(model, list(X_tr.columns)),
+            "eval_curves": _extract_eval_curves(model),
             "priors": priors,
         }
         return model, meta
@@ -589,6 +628,7 @@ def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
         "present_cells": list(range(N_CELLS)),
         "best_iteration": int(model.get_best_iteration()),
         "top_features": _top_feature_importances(model, list(X_tr.columns)),
+        "eval_curves": _extract_eval_curves(model),
         "priors": priors,
     }
     return model, meta
@@ -721,13 +761,70 @@ def predict_proba_matrix(model, df: pd.DataFrame,
     return proba, classes
 
 
+def _compute_full_metrics(proba: np.ndarray, classes: np.ndarray,
+                          yt: np.ndarray, val_rows: pd.DataFrame,
+                          y_train: pd.Series, ks: Tuple[int, ...],
+                          cfg: WardConfig) -> dict:
+    """Единый расчёт Top-K, Near, MRR, NDCG@3/5, NLL, Brier, ECE и геом. ошибок."""
+    k_max = min(max(ks), proba.shape[1])
+    order = np.argsort(-proba, axis=1)
+    ranked_labels = classes[order]
+    top_labels = ranked_labels[:, :k_max]
+
+    counts = np.bincount(y_train.to_numpy(), minlength=N_CELLS)
+    freq_order = np.argsort(-counts)
+
+    lx = val_rows["last_x"].to_numpy(np.float64)
+    ly = val_rows["last_y"].to_numpy(np.float64)
+    metrics: Dict[str, object] = _subset_metrics(
+        top_labels, yt, freq_order, ks, k_max, lx, ly, cfg)
+
+    # NLL, Brier, ECE, MRR и NDCG@K по полному ранжированию
+    class_to_pos = {int(c): i for i, c in enumerate(classes)}
+    pos_idx = np.array([class_to_pos[int(c)] for c in yt])
+    p_true = np.clip(proba[np.arange(len(yt)), pos_idx], 1e-9, 1.0)
+    metrics["nll"] = float(-np.log(p_true).mean())
+    onehot = np.zeros_like(proba)
+    onehot[np.arange(len(yt)), pos_idx] = 1.0
+    metrics["brier"] = float(np.sum((proba - onehot) ** 2, axis=1).mean())
+    metrics["ece"] = _expected_calibration_error(proba, pos_idx)
+
+    ranks = np.where(order == pos_idx[:, None])[1] + 1
+    metrics["mrr"] = float((1.0 / ranks).mean())
+    metrics["ndcg3"] = float(np.where(ranks <= 3, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
+    metrics["ndcg5"] = float(np.where(ranks <= 5, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
+
+    pred1 = ranked_labels[:, 0]
+    cheb = np.maximum(np.abs(pred1 // GRID - yt // GRID), np.abs(pred1 % GRID - yt % GRID))
+    metrics["mean_cheb_err"] = float(cheb.mean())
+    if "ward_x" in val_rows.columns and "ward_y" in val_rows.columns:
+        _, _, cx, cy = _cell_centers(cfg)
+        wx = val_rows["ward_x"].to_numpy(np.float64)
+        wy = val_rows["ward_y"].to_numpy(np.float64)
+        metrics["mean_dist_units"] = float(np.hypot(cx[pred1] - wx, cy[pred1] - wy).mean())
+
+    if "game_time" in val_rows.columns:
+        gt = val_rows["game_time"].to_numpy(np.float64)
+        by_phase: Dict[str, dict] = {}
+        for phase_name, lo, hi in GAME_PHASES:
+            mask = (gt >= lo) & (gt < hi)
+            if mask.any():
+                by_phase[phase_name] = _subset_metrics(
+                    top_labels[mask], yt[mask], freq_order, ks, k_max,
+                    lx[mask], ly[mask], cfg)
+        if by_phase:
+            metrics["by_phase"] = by_phase
+
+    return metrics
+
+
 def evaluate_quality(model, df: pd.DataFrame,
                      target_col: str = "cell", group_col: str = "match_id",
                      val_fraction: float = 0.2, seed: int = 2026,
                      ks: Tuple[int, ...] = (1, 3, 5),
                      cfg: Optional[WardConfig] = None,
                      meta: Optional[dict] = None) -> dict:
-    """Top-K accuracy, near-miss (Chebyshev <= 1) и baselines на отложенных матчах."""
+    """Top-K accuracy, near-miss, MRR/NDCG, калибровка и baselines на отложенных матчах."""
     if cfg is None:
         cfg = DEFAULT_CONFIG
 
@@ -755,43 +852,68 @@ def evaluate_quality(model, df: pd.DataFrame,
         proba, classes = predict_proba_matrix(model, val_rows, meta=meta, cfg=cfg)
         yt = val_rows[target_col].astype(int).to_numpy()
 
-    k_max = min(max(ks), proba.shape[1])
-    top = np.argpartition(-proba, k_max - 1, axis=1)[:, :k_max]
-    top_scores = np.take_along_axis(proba, top, axis=1)
-    order = np.argsort(-top_scores, axis=1)
-    top = np.take_along_axis(top, order, axis=1)
-    top_labels = classes[top]
+    return _compute_full_metrics(proba, classes, yt, val_rows, y_train, ks, cfg)
 
-    counts = np.bincount(y_train.to_numpy(), minlength=N_CELLS)
-    freq_order = np.argsort(-counts)
 
-    lx = val_rows["last_x"].to_numpy(np.float64)
-    ly = val_rows["last_y"].to_numpy(np.float64)
-    metrics: Dict[str, object] = _subset_metrics(
-        top_labels, yt, freq_order, ks, k_max, lx, ly, cfg)
+def evaluate_3way_split(df: pd.DataFrame,
+                        target_col: str = "cell",
+                        group_col: str = "match_id",
+                        val_fraction: float = 0.15,
+                        test_fraction: float = 0.15,
+                        seed: int = 2026,
+                        ensemble: bool = True,
+                        params_override: Optional[dict] = None,
+                        cfg: WardConfig = DEFAULT_CONFIG) -> dict:
+    """Строгая 3-частная проверка по match_id: Train (~70%) / Early-Stop Val (~15%) / Test (~15%)."""
+    s1 = GroupShuffleSplit(n_splits=1, test_size=test_fraction, random_state=seed)
+    dev_idx, test_idx = next(s1.split(df, df[target_col], groups=df[group_col]))
+    dev_df = df.iloc[dev_idx].reset_index(drop=True)
+    test_df = df.iloc[test_idx].reset_index(drop=True)
 
-    # NLL, Brier score и ECE по истинному классу (калибровка вероятностей)
-    class_to_pos = {int(c): i for i, c in enumerate(classes)}
-    pos_idx = np.array([class_to_pos[int(c)] for c in yt])
-    p_true = np.clip(proba[np.arange(len(yt)), pos_idx], 1e-9, 1.0)
-    metrics["nll"] = float(-np.log(p_true).mean())
-    onehot = np.zeros_like(proba)
-    onehot[np.arange(len(yt)), pos_idx] = 1.0
-    metrics["brier"] = float(np.sum((proba - onehot) ** 2, axis=1).mean())
-    metrics["ece"] = _expected_calibration_error(proba, pos_idx)
+    rel_val = val_fraction / max(1.0 - test_fraction, 1e-6)
+    s2 = GroupShuffleSplit(n_splits=1, test_size=rel_val, random_state=seed + 1)
+    tr_idx, va_idx = next(s2.split(dev_df, dev_df[target_col], groups=dev_df[group_col]))
+    tr_df = dev_df.iloc[tr_idx].reset_index(drop=True)
+    va_df = dev_df.iloc[va_idx].reset_index(drop=True)
 
-    if "game_time" in val_rows.columns:
-        gt = val_rows["game_time"].to_numpy(np.float64)
-        by_phase: Dict[str, dict] = {}
-        for phase_name, lo, hi in GAME_PHASES:
-            mask = (gt >= lo) & (gt < hi)
-            if mask.any():
-                by_phase[phase_name] = _subset_metrics(
-                    top_labels[mask], yt[mask], freq_order, ks, k_max,
-                    lx[mask], ly[mask], cfg)
-        if by_phase:
-            metrics["by_phase"] = by_phase
+    priors = fit_spatial_priors(tr_df, target_col)
+    oof_mats = _compute_oof_priors(tr_df, target_col, group_col, n_splits=5)
+    val_mats = _apply_spatial_priors(va_df, priors)
 
+    X_tr = build_candidate_table(tr_df, oof_mats, cfg=cfg)
+    y_tr = (np.tile(np.arange(N_CELLS), len(tr_df))
+            == np.repeat(tr_df[target_col].to_numpy(np.int64), N_CELLS)).astype(np.float32)
+    g_tr = np.repeat(np.arange(len(tr_df), dtype=np.int32), N_CELLS)
+
+    X_va = build_candidate_table(va_df, val_mats, cfg=cfg)
+    y_va = (np.tile(np.arange(N_CELLS), len(va_df))
+            == np.repeat(va_df[target_col].to_numpy(np.int64), N_CELLS)).astype(np.float32)
+    g_va = np.repeat(np.arange(len(va_df), dtype=np.int32), N_CELLS)
+
+    tr_pool, va_pool = Pool(X_tr, y_tr, group_id=g_tr), Pool(X_va, y_va, group_id=g_va)
+    if ensemble:
+        models = []
+        base_seed = int((params_override or {}).get("random_seed", SPATIAL_PARAMS["random_seed"]))
+        for idx, cfg_ov in enumerate(ENSEMBLE_CONFIGS):
+            params = {**SPATIAL_PARAMS, **cfg_ov, **(params_override or {}),
+                      "verbose": False, "random_seed": base_seed + idx}
+            models.append(_fit_single_ranker(tr_pool, va_pool, params))
+        model = SpatialWardEnsemble(models)
+    else:
+        params = {**SPATIAL_PARAMS, **(params_override or {}), "verbose": False}
+        model = _fit_single_ranker(tr_pool, va_pool, params)
+
+    local_meta = {
+        "model_type": "spatial",
+        "priors": priors,
+        "candidate_cols": list(X_tr.columns),
+    }
+    proba, classes = predict_proba_matrix(model, test_df, meta=local_meta, cfg=cfg)
+    yt = test_df[target_col].astype(int).to_numpy()
+    metrics = _compute_full_metrics(proba, classes, yt, test_df, tr_df[target_col].astype(int), (1, 3, 5), cfg)
+    metrics["n_train"] = int(len(tr_df))
+    metrics["n_val_es"] = int(len(va_df))
+    metrics["n_test"] = int(len(test_df))
     return metrics
 
 
