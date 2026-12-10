@@ -49,8 +49,7 @@ def main() -> int:
             print(f"  game_time: {frame['game_time'].min():.0f}..{frame['game_time'].max():.0f}")
             print(f"  ward_x range: {frame['ward_x'].min():.0f}..{frame['ward_x'].max():.0f}")
             print(f"  ward_y range: {frame['ward_y'].min():.0f}..{frame['ward_y'].max():.0f}")
-            bought = frame["obs_bought_120s"]
-            print(f"  obs_bought_120s>0: {(bought > 0).mean():.1%}")
+            print(f"  our_wards_active>0: {(frame['our_wards_active'] > 0).mean():.1%}")
             assert frame["cell"].between(0, 63).all()
 
     print("\nGEM ADAPTER OK")

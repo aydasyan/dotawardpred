@@ -32,6 +32,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -44,6 +45,7 @@ _OPENDOTA_ENDPOINTS = {
     "parsed": "https://api.opendota.com/api/parsedMatches",
     "public": "https://api.opendota.com/api/publicMatches",
 }
+_OPENDOTA_EXPLORER_URL = "https://api.opendota.com/api/explorer"
 
 
 def fetch_recent_match_ids(source: str, limit: int, max_age_days: float,
@@ -116,6 +118,58 @@ def fetch_recent_match_ids(source: str, limit: int, max_age_days: float,
         if page_delay > 0:
             time.sleep(page_delay)
 
+    return ids
+
+
+def fetch_explorer_match_ids(limit: int,
+                             since_ts: Optional[float] = None,
+                             until_ts: Optional[float] = None,
+                             min_rank_tier: Optional[int] = None,
+                             max_rank_tier: Optional[int] = None,
+                             game_modes: Optional[set] = None,
+                             lobby_types: Optional[set] = None,
+                             min_duration: int = 900) -> List[int]:
+    """Получить до `limit` match_id из исторической таблицы `public_matches` через /api/explorer SQL."""
+    conds = []
+    if since_ts is not None:
+        conds.append(f"start_time >= {int(since_ts)}")
+    if until_ts is not None:
+        conds.append(f"start_time <= {int(until_ts)}")
+    if min_rank_tier is not None:
+        conds.append(f"avg_rank_tier >= {int(min_rank_tier)}")
+    if max_rank_tier is not None:
+        conds.append(f"avg_rank_tier <= {int(max_rank_tier)}")
+    if game_modes:
+        vals = ", ".join(str(int(m)) for m in sorted(game_modes))
+        conds.append(f"game_mode IN ({vals})")
+    if lobby_types:
+        vals = ", ".join(str(int(l)) for l in sorted(lobby_types))
+        conds.append(f"lobby_type IN ({vals})")
+    if min_duration and int(min_duration) > 0:
+        conds.append(f"duration >= {int(min_duration)}")
+
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
+    sql = (
+        f"SELECT match_id FROM public_matches {where} "
+        f"ORDER BY start_time DESC LIMIT {int(limit)}"
+    )
+    url = f"{_OPENDOTA_EXPLORER_URL}?sql={urllib.parse.quote(sql)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "DotaWardPrediction/1.0"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if payload.get("err"):
+        raise RuntimeError(f"OpenDota explorer error: {payload['err']}")
+
+    ids: List[int] = []
+    seen = set()
+    for row in payload.get("rows") or []:
+        mid = row.get("match_id")
+        if mid is None:
+            continue
+        mid = int(mid)
+        if mid not in seen:
+            seen.add(mid)
+            ids.append(mid)
     return ids
 
 
@@ -210,8 +264,8 @@ def process_match(match_id: int, out_dir_str: str, keep_dem: bool = False,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Сбор и кэширование реплеев Dota 2")
-    parser.add_argument("--source", choices=tuple(_OPENDOTA_ENDPOINTS), default="pro",
-                        help="эндпоинт OpenDota (по умолчанию: pro)")
+    parser.add_argument("--source", choices=("pro", "parsed", "public", "explorer"), default="pro",
+                        help="эндпоинт OpenDota (explorer — быстрый SQL по историческим датам; по умолчанию: pro)")
     parser.add_argument("--limit", type=int, default=20,
                         help="сколько матчей собрать (по умолчанию: 20)")
     parser.add_argument("--match-ids", type=int, nargs="+",
@@ -239,8 +293,9 @@ def main() -> int:
                         help="допустимые game_mode (1=All Pick, 2=Captains Mode, "
                              "13=Limited Heroes, 19=event; только --source public)")
     parser.add_argument("--lobby-type", type=int, nargs="+", default=None,
-                        help="допустимые lobby_type (12=event, 14=new player; "
-                             "только --source public)")
+                        help="допустимые lobby_type (7=ranked, 12=event; только --source public/explorer)")
+    parser.add_argument("--min-duration", type=int, default=900,
+                        help="минимальная длительность матча в секундах для --source explorer (по умолчанию: 900)")
     parser.add_argument("--workers", type=int, default=1,
                         help="число параллельных процессов парсинга (по умолчанию: 1)")
     parser.add_argument("--delay", type=float, default=1.0,
@@ -257,8 +312,8 @@ def main() -> int:
     since_ts = _parse_date(args.since, end_of_day=False) if args.since else None
     until_ts = _parse_date(args.until, end_of_day=True) if args.until else None
     rank_filter = args.min_rank_tier is not None or args.max_rank_tier is not None
-    if rank_filter and args.source != "public" and not (args.match_ids or args.ids_file):
-        print("ВНИМАНИЕ: avg_rank_tier есть только у --source public; "
+    if rank_filter and args.source not in ("public", "explorer") and not (args.match_ids or args.ids_file):
+        print("ВНИМАНИЕ: avg_rank_tier есть только у --source public/explorer; "
               "фильтр MMR проигнорирован", flush=True)
         rank_filter = False
 
@@ -267,6 +322,18 @@ def main() -> int:
     elif args.ids_file:
         with open(args.ids_file, encoding="utf-8") as fh:
             match_ids = [int(line.strip()) for line in fh if line.strip() and not line.startswith("#")]
+    elif args.source == "explorer" or (args.source == "public" and until_ts is not None):
+        print("Запрос исторических матчей через OpenDota /api/explorer (SQL)...", flush=True)
+        match_ids = fetch_explorer_match_ids(
+            args.limit,
+            since_ts=since_ts, until_ts=until_ts,
+            min_rank_tier=args.min_rank_tier if rank_filter else None,
+            max_rank_tier=args.max_rank_tier if rank_filter else None,
+            game_modes=set(args.game_mode) if args.game_mode else None,
+            lobby_types=set(args.lobby_type) if args.lobby_type else None,
+            min_duration=args.min_duration,
+        )
+        print(f"Получено {len(match_ids)} match_id", flush=True)
     else:
         print(f"Запрос до {args.limit} матчей из OpenDota ({args.source})...", flush=True)
         match_ids = fetch_recent_match_ids(

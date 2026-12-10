@@ -10,13 +10,14 @@
 
 Примеры:
     python train.py replays/*.json.gz --workers 4
-    python train.py replays/*.json.gz --workers 4 --live-only --ensemble
+    python train.py replays/*.json.gz --workers 4 --ensemble
     python train.py data/matches/*.jsonl --model-out ward_model.cbm
 """
 
 from __future__ import annotations
 
 import argparse
+import time
 
 import pandas as pd
 
@@ -41,8 +42,6 @@ def main() -> int:
     parser.add_argument("--meta-out", default="ward_model_meta.json")
     parser.add_argument("--workers", type=int, default=1,
                         help="процессы для сборки датасета (1 = последовательно)")
-    parser.add_argument("--live-only", action="store_true",
-                        help="исключить replay-only признаки (покупки вардов врага)")
     args = parser.parse_args()
 
     if args.cache:
@@ -60,9 +59,12 @@ def main() -> int:
           f"{dataset['cell'].nunique()} непустых клеток из 64")
     print(dataset["cell"].value_counts().describe().to_string())
 
+    t_train = time.monotonic()
     model, meta = train_ward_classifier(
-        dataset, live_only=args.live_only, model_type=args.model_type,
-        ensemble=args.ensemble)
+        dataset, model_type=args.model_type, ensemble=args.ensemble)
+    train_sec = time.monotonic() - t_train
+    meta["train_seconds"] = round(train_sec, 1)
+    print(f"Время обучения: {train_sec:.1f} с")
 
     metrics = evaluate_quality(model, dataset, meta=meta)
     meta["metrics"] = metrics
@@ -77,7 +79,9 @@ def main() -> int:
                       f"равномерно {metrics[f'uniform_top{k}']:.3f}")
         if "near_miss" in metrics:
             print(f"  Near (Chebyshev <= 1): {metrics['near_miss']:.3f} | "
-                  f"NLL: {metrics.get('nll', float('nan')):.3f}")
+                  f"NLL: {metrics.get('nll', float('nan')):.3f} | "
+                  f"Brier: {metrics.get('brier', float('nan')):.3f} | "
+                  f"ECE: {metrics.get('ece', float('nan')):.4f}")
         if "last_position_top1" in metrics:
             print(f"  Baseline 'клетка последней позиции': "
                   f"{metrics['last_position_top1']:.3f} "
@@ -99,6 +103,12 @@ def main() -> int:
                 if "last_position_top1" in pm:
                     parts.append(f"last_pos {pm['last_position_top1']:.3f}")
                 print(f"    {phase_name:5s}: " + " | ".join(parts))
+        top_feats = meta.get("top_features") or []
+        if top_feats:
+            print("  Топ-10 признаков (PredictionValuesChange):")
+            print("    " + ", ".join(
+                f"{item['feature']} ({item['importance']:.1f}%)"
+                for item in top_feats[:10]))
 
     if isinstance(model, SpatialWardEnsemble):
         meta["ensemble_files"] = model.save_model(args.model_out)

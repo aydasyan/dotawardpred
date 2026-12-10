@@ -36,7 +36,7 @@ def _cell_center(cell: int, cfg: WardConfig = DEFAULT_CONFIG) -> tuple[float, fl
 
 def _load_perspective(path: Path, target_slot: int, cfg: WardConfig):
     """Загрузить матч и выбрать перспективу команды-наблюдателя (врага для target_slot)."""
-    if path.suffix.lower() in (".dem", ".json"):
+    if path.suffix.lower() in (".dem", ".json") or path.name.lower().endswith(".json.gz"):
         from wardpred.gem_loader import load_match_gem
         perspectives = load_match_gem(path, cfg)
         if not perspectives:

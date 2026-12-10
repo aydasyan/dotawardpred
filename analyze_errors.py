@@ -1,11 +1,11 @@
 """Post-hoc разбор ошибок модели на отложенных матчах.
 
-Поддерживает как обучение на лету (--model-type spatial|multiclass, --live-only,
---ensemble), так и оценку уже сохранённой модели (--model + --meta).
+Поддерживает как обучение на лету (--model-type spatial|multiclass, --ensemble),
+так и оценку уже сохранённой модели (--model + --meta).
 
 Примеры:
     python analyze_errors.py "replays/*.json.gz" --workers 4
-    python analyze_errors.py "replays/*.json.gz" --model ward_model_live.cbm --meta ward_model_live_meta.json
+    python analyze_errors.py "replays/*.json.gz" --model ward_model.cbm --meta ward_model_meta.json
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ if hasattr(sys.stdout, "reconfigure"):
 from wardpred.cache import load_or_build_dataset
 from wardpred.config import DEFAULT_CONFIG
 from wardpred.features import xy_to_cell
-from wardpred.model import (GRID, fit_spatial_priors, is_spatial_model,
+from wardpred.model import (GRID, _expected_calibration_error,
+                            fit_spatial_priors, is_spatial_model,
                             load_model, predict_proba_matrix,
                             train_ward_classifier)
 
@@ -40,7 +41,6 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--rebuild-cache", action="store_true")
     parser.add_argument("--model-type", choices=("spatial", "multiclass"), default="spatial")
-    parser.add_argument("--live-only", action="store_true")
     parser.add_argument("--ensemble", action="store_true")
     parser.add_argument("--model", default=None, help="путь к готовой .cbm модели")
     parser.add_argument("--meta", default=None, help="путь к JSON-метаданным готовой модели")
@@ -66,7 +66,7 @@ def main() -> int:
         model = load_model(args.model, meta)
     else:
         model, meta = train_ward_classifier(
-            dataset, live_only=args.live_only, model_type=args.model_type,
+            dataset, model_type=args.model_type,
             ensemble=args.ensemble, cfg=cfg)
 
     if is_spatial_model(model, meta):
@@ -99,16 +99,20 @@ def main() -> int:
     class_to_pos = {int(c): i for i, c in enumerate(classes)}
     pos_idx = np.array([class_to_pos[int(c)] for c in yt])
     nll = float(-np.log(np.clip(proba[np.arange(len(yt)), pos_idx], 1e-9, 1.0)).mean())
+    onehot = np.zeros_like(proba)
+    onehot[np.arange(len(yt)), pos_idx] = 1.0
+    brier = float(np.sum((proba - onehot) ** 2, axis=1).mean())
+    ece = _expected_calibration_error(proba, pos_idx)
 
     lx = val["last_x"].to_numpy(np.float64)
     ly = val["last_y"].to_numpy(np.float64)
     known = (lx != -1.0) & (ly != -1.0)
     lp_top1 = float((xy_to_cell(lx[known], ly[known], cfg) == yt[known]).mean()) if known.any() else float("nan")
 
-    print(f"\n=== Ошибки модели (n={len(val)}, type={meta.get('model_type', 'multiclass')}, "
-          f"live_only={meta.get('live_only', False)}) ===")
+    print(f"\n=== Ошибки модели (n={len(val)}, type={meta.get('model_type', 'multiclass')}) ===")
     print(f"Top-1: {hit1.mean():.3f} | Top-3: {hit3.mean():.3f} | Top-5: {hit5.mean():.3f} | "
-          f"Near(<=1): {near.mean():.3f} | NLL: {nll:.3f} | last_pos: {lp_top1:.3f}")
+          f"Near(<=1): {near.mean():.3f} | NLL: {nll:.3f} | Brier: {brier:.3f} | "
+          f"ECE: {ece:.4f} | last_pos: {lp_top1:.3f}")
     if (~hit1).any():
         print(f"Среднее Chebyshev-расстояние ошибки: {cheb[~hit1].mean():.2f} клеток")
 

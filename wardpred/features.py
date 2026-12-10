@@ -2,7 +2,7 @@
 
 Инвариант анти-утечки: все запросы к событиям — строго time <= T. Целевые
 obs-события никогда не попадают в признаки по построению (фичи берутся только
-из потоков intervals/purchases/deaths/buildings).
+из потоков intervals/deaths/buildings/our_obs и полностью совместимы с live).
 
 Производительность:
   * «сколько событий в окне [T-Δt, T]» — разность np.searchsorted по
@@ -47,16 +47,8 @@ FEATURE_COLS: List[str] = [
     "deaths_7m_cells_mask",
     "last_death_x", "last_death_y", "time_since_last_death",
     "our_wards_active", "our_wards_cells_mask",
-    "obs_bought_60s", "obs_bought_120s", "time_since_obs_buy",
     "team", "hero_id",
 ]
-
-# Признаки из combatlog покупок врага: доступны в реплее, но отсутствуют в live
-REPLAY_ONLY_FEATURES: Tuple[str, ...] = (
-    "obs_bought_60s",
-    "obs_bought_120s",
-    "time_since_obs_buy",
-)
 
 _EMPTY_SNAPSHOTS = pd.DataFrame(columns=FEATURE_COLS + ["match_id"])
 _EMPTY_RESULT = pd.DataFrame(columns=FEATURE_COLS + ["cell", "ward_x", "ward_y", "match_id"])
@@ -607,27 +599,6 @@ def build_snapshots(match: MatchEvents,
                 obs_t, cfg.obs_lifetime_seconds, cfg,
             )
 
-    # --- покупки вардов саппортом (прокси obs_in_inventory) -------------------------
-    bought60 = np.zeros(n)
-    bought120 = np.zeros(n)
-    since_buy = np.full(n, -1.0)
-    buy_by_slot: Dict[int, np.ndarray] = {}
-    if not match.purchases.empty:
-        p = match.purchases.sort_values("time", kind="stable")
-        for slot, grp in p.groupby("slot"):
-            buy_by_slot[int(slot)] = grp["time"].to_numpy(np.float64)
-    for slot in np.unique(obs_slot):
-        idx = np.flatnonzero(obs_slot == slot)
-        times = obs_t[idx]
-        pt = buy_by_slot.get(int(slot))
-        if pt is None or pt.size == 0:
-            continue
-        hi = np.searchsorted(pt, times, side="right")
-        bought60[idx] = hi - np.searchsorted(pt, times - cfg.window_seconds, side="left")
-        bought120[idx] = hi - np.searchsorted(pt, times - cfg.long_window_seconds, side="left")
-        has = hi > 0
-        since_buy[idx] = np.where(has, times - pt[np.clip(hi - 1, 0, None)], -1.0)
-
     # --- сборка ---------------------------------------------------------------------
     # клетка/строка/столбец последней видимой и экстраполированной позиции (-1 = неизвестно)
     known = np.isfinite(last_x) & np.isfinite(last_y)
@@ -694,9 +665,6 @@ def build_snapshots(match: MatchEvents,
         "time_since_last_death": since_death.astype(np.float32),
         "our_wards_active": our_wards_active,
         "our_wards_cells_mask": our_wards_mask,
-        "obs_bought_60s": bought60.astype(np.int8),
-        "obs_bought_120s": bought120.astype(np.int8),
-        "time_since_obs_buy": since_buy.astype(np.float32),
         "team": support_team,
         "hero_id": hero_id.astype(np.int16),
     })

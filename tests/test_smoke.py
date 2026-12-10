@@ -88,12 +88,10 @@ def test_features_snapshot():
     assert 0 <= int(row["cell"]) <= 63
     assert int(row["is_night"]) in (0, 1)
     assert row["time_unseen"] == 0.0            # срез в t=120 есть → виден
-    assert int(row["obs_bought_120s"]) == 2     # обе покупки в окне 120с
-    assert int(row["obs_bought_60s"]) == 2      # окно [T-60, T] включительно: 60.0 входит
-    assert abs(float(row["time_since_obs_buy"]) - 20.0) < 1e-3
     assert float(row["networth_advantage"]) == row["networth_advantage"]  # не NaN
     assert int(row["deaths_60s_global"]) == 2   # смерти в 110 и 115
     assert int(row["local_buildings_60s"]) in (0, 1)  # башня в 118, радиус решает
+    assert {"obs_bought_60s", "obs_bought_120s", "time_since_obs_buy"}.isdisjoint(FEATURE_COLS)
     assert not df[[*FEATURE_COLS]].isna().any().any()  # весь вектор без NaN
     return df
 

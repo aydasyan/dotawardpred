@@ -14,8 +14,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardpred.config import DEFAULT_CONFIG
-from wardpred.features import REPLAY_ONLY_FEATURES, xy_to_cell
-from wardpred.model import (SpatialWardEnsemble, TopKAccuracy,
+from wardpred.features import xy_to_cell
+from wardpred.model import (SPATIAL_PARAMS, SpatialWardEnsemble, TopKAccuracy,
                             build_class_weights, evaluate_quality, load_model,
                             predict_heatmap, predict_proba_matrix,
                             proba_to_heatmap, save_meta, train_ward_classifier)
@@ -88,9 +88,6 @@ def _synthetic_dataset(n_matches: int = 4, n_wards_per_match: int = 60,
             "time_since_last_death": rng.uniform(0, 200, n),
             "our_wards_active": rng.integers(0, 4, n).astype(np.int16),
             "our_wards_cells_mask": rng.integers(0, 1 << 30, n, dtype=np.int64),
-            "obs_bought_60s": rng.integers(0, 3, n).astype(np.int8),
-            "obs_bought_120s": rng.integers(0, 4, n).astype(np.int8),
-            "time_since_obs_buy": rng.uniform(0, 200, n),
             "team": np.ones(n, np.int8),
             "hero_id": rng.integers(1, 30, n).astype(np.int16),
             "cell": xy_to_cell(ward_x, ward_y, DEFAULT_CONFIG).astype(np.int16),
@@ -127,6 +124,7 @@ def test_train_and_predict():
         },
     )
     assert meta["model_type"] == "spatial" and "priors" in meta
+    assert meta.get("top_features") and len(meta["top_features"]) > 0
     row = df.iloc[[0]]
     heat = predict_heatmap(model, row, meta=meta)
     assert heat.shape == (8, 8)
@@ -159,6 +157,8 @@ def test_evaluate_quality():
                 "last_position_top1", "last_position_coverage"):
         assert 0.0 <= metrics[key] <= 1.0, key
     assert metrics["nll"] > 0.0
+    assert 0.0 <= metrics["brier"] <= 2.0
+    assert 0.0 <= metrics["ece"] <= 1.0
     assert abs(metrics["uniform_top1"] - 1 / 64) < 1e-9
     assert metrics["last_position_coverage"] == 1.0
     assert metrics["top1"] <= metrics["top3"] + 1e-12
@@ -192,21 +192,21 @@ def test_evaluate_top1_matches_argmax():
     assert abs(metrics["top1"] - metrics_k1["top1"]) < 1e-12
 
 
-def test_live_only_excludes_replay_features():
-    """Режим live_only исключает покупки врага и корректно оценивается в evaluate_quality."""
+def test_no_replay_only_features_and_fast_newton():
+    """Replay-only покупки исключены из пайплайна, по умолчанию включён быстрый Newton."""
     df = _synthetic_dataset()
     model, meta = train_ward_classifier(
         df,
-        live_only=True,
         model_type="spatial",
         params_override={
             "iterations": 30, "learning_rate": 0.2, "depth": 4,
             "metric_period": 20, "early_stopping_rounds": None,
         },
     )
-    assert meta["live_only"] is True
-    assert not (set(REPLAY_ONLY_FEATURES) & set(meta["feature_cols"]))
-    assert not (set(REPLAY_ONLY_FEATURES) & set(meta["candidate_cols"]))
+    replay_cols = {"obs_bought_60s", "obs_bought_120s", "time_since_obs_buy"}
+    assert replay_cols.isdisjoint(meta["feature_cols"])
+    assert replay_cols.isdisjoint(meta["candidate_cols"])
+    assert SPATIAL_PARAMS["leaf_estimation_method"] == "Newton"
     metrics = evaluate_quality(model, df, meta=meta)
     assert metrics["n_val"] > 0
 
@@ -217,7 +217,6 @@ def test_spatial_ensemble_save_load():
     df = _synthetic_dataset()
     model, meta = train_ward_classifier(
         df,
-        live_only=True,
         model_type="spatial",
         ensemble=True,
         params_override={
@@ -227,6 +226,7 @@ def test_spatial_ensemble_save_load():
     )
     assert isinstance(model, SpatialWardEnsemble) and len(model.models) == 3
     assert meta["ensemble"] is True
+    assert meta.get("top_features") and len(meta["top_features"]) > 0
 
     proba1, classes1 = predict_proba_matrix(model, df.iloc[:3], meta=meta)
     assert proba1.shape == (3, 64) and np.allclose(proba1.sum(axis=1), 1.0, atol=1e-6)
@@ -271,7 +271,7 @@ if __name__ == "__main__":
     test_train_and_predict()
     test_evaluate_quality()
     test_evaluate_top1_matches_argmax()
-    test_live_only_excludes_replay_features()
+    test_no_replay_only_features_and_fast_newton()
     test_spatial_ensemble_save_load()
     test_multiclass_mode()
     print("MODEL SMOKE OK")

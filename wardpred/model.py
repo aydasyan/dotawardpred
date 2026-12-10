@@ -23,7 +23,7 @@ from scipy.ndimage import gaussian_filter
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
 
 from .config import DEFAULT_CONFIG, WardConfig
-from .features import FEATURE_COLS, REPLAY_ONLY_FEATURES
+from .features import FEATURE_COLS
 
 GRID = 8
 N_CELLS = GRID * GRID
@@ -58,21 +58,26 @@ BASE_PARAMS = dict(
 
 SPATIAL_PARAMS = dict(
     loss_function="QuerySoftMax",
-    iterations=1500,
-    learning_rate=0.035,
+    leaf_estimation_method="Newton",
+    leaf_estimation_iterations=2,
+    border_count=128,
+    rsm=0.5,
+    iterations=2000,
+    learning_rate=0.06,
     depth=6,
     l2_leaf_reg=10.0,
+    early_stopping_rounds=100,
     random_seed=2026,
     thread_count=-1,
     allow_writing_files=False,
-    metric_period=200,
+    metric_period=100,
 )
 
 # Разнообразные конфигурации глубин/регуляризации для SpatialWardEnsemble
 ENSEMBLE_CONFIGS: Tuple[dict, ...] = (
-    dict(depth=6, l2_leaf_reg=10.0, learning_rate=0.035, random_strength=1.0),
-    dict(depth=5, l2_leaf_reg=15.0, learning_rate=0.04, random_strength=1.5),
-    dict(depth=7, l2_leaf_reg=20.0, learning_rate=0.03, random_strength=1.5),
+    dict(depth=6, l2_leaf_reg=10.0, learning_rate=0.06, random_strength=1.0),
+    dict(depth=5, l2_leaf_reg=15.0, learning_rate=0.07, random_strength=1.5),
+    dict(depth=7, l2_leaf_reg=20.0, learning_rate=0.06, random_strength=1.5),
 )
 
 
@@ -93,6 +98,12 @@ class SpatialWardEnsemble:
 
     def get_best_iteration(self) -> int:
         return int(round(np.mean([m.get_best_iteration() for m in self.models])))
+
+    def get_feature_importance(self) -> np.ndarray:
+        """Средняя важность признаков (PredictionValuesChange) по всем членам ансамбля."""
+        imps = [np.asarray(m.get_feature_importance(type="PredictionValuesChange"),
+                           dtype=np.float64) for m in self.models]
+        return np.mean(imps, axis=0)
 
     def save_model(self, path: str) -> List[str]:
         member_paths = _ensemble_member_paths(path, len(self.models))
@@ -305,7 +316,6 @@ def _unpack_mask_features(df: pd.DataFrame, col: str) -> Tuple[np.ndarray, np.nd
 
 
 def build_candidate_table(df: pd.DataFrame, prior_mats,
-                          live_only: bool = False,
                           cfg: WardConfig = DEFAULT_CONFIG) -> pd.DataFrame:
     """Развернуть N снэпшотов в N*64 пар (snapshot, cell) с 7-минутной геометрией."""
     p_all, p_team, p_tp, p_trans = prior_mats
@@ -462,10 +472,6 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
         "time_since_last_death": rep("time_since_last_death", -1.0),
         "time_since_tower_kill": rep("time_since_tower_kill", -1.0),
     }
-    if not live_only:
-        data["obs_bought_60s"] = rep("obs_bought_60s", 0.0)
-        data["obs_bought_120s"] = rep("obs_bought_120s", 0.0)
-        data["time_since_obs_buy"] = rep("time_since_obs_buy", -1.0)
     return pd.DataFrame(data)
 
 
@@ -475,11 +481,47 @@ def _softmax_rows(scores_2d: np.ndarray) -> np.ndarray:
     return e / e.sum(axis=1, keepdims=True)
 
 
+def _top_feature_importances(model, feature_names: List[str],
+                             top_n: int = 15) -> List[dict]:
+    """Топ-N признаков по важности PredictionValuesChange (в сумме ~100%)."""
+    if isinstance(model, SpatialWardEnsemble):
+        imps = model.get_feature_importance()
+    else:
+        imps = np.asarray(model.get_feature_importance(type="PredictionValuesChange"),
+                          dtype=np.float64)
+    total = float(imps.sum())
+    if total > 0:
+        imps = imps * (100.0 / total)
+    order = np.argsort(-imps)[:top_n]
+    return [
+        {"feature": str(feature_names[i]), "importance": round(float(imps[i]), 3)}
+        for i in order
+    ]
+
+
+def _expected_calibration_error(proba: np.ndarray, pos_idx: np.ndarray,
+                                n_bins: int = 10) -> float:
+    """Expected Calibration Error (ECE) по максимальной предсказанной вероятности."""
+    if len(proba) == 0:
+        return 0.0
+    conf = proba.max(axis=1)
+    pred = proba.argmax(axis=1)
+    acc = (pred == pos_idx).astype(np.float64)
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i, (lo, hi) in enumerate(zip(bins[:-1], bins[1:])):
+        mask = (conf >= lo) & (conf <= hi if i == n_bins - 1 else conf < hi)
+        if mask.any():
+            ece += float(mask.mean()) * abs(float(acc[mask].mean()) - float(conf[mask].mean()))
+    return float(ece)
+
+
 def _fit_single_ranker(train_pool: Pool, val_pool: Pool, params: dict) -> CatBoostRanker:
     p = {**params}
-    early_stopping = p.pop("early_stopping_rounds", 150)
+    early_stopping = p.pop("early_stopping_rounds", 100)
+    verbose = p.pop("verbose", p.get("metric_period", 100))
     model = CatBoostRanker(**p)
-    fit_kwargs = dict(eval_set=val_pool, verbose=p.get("metric_period", 200))
+    fit_kwargs = dict(eval_set=val_pool, verbose=verbose)
     if early_stopping is not None:
         fit_kwargs["early_stopping_rounds"] = early_stopping
     model.fit(train_pool, **fit_kwargs)
@@ -487,8 +529,8 @@ def _fit_single_ranker(train_pool: Pool, val_pool: Pool, params: dict) -> CatBoo
 
 
 def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
-                   val_fraction: float, seed: int, live_only: bool,
-                   ensemble: bool, params_override: Optional[dict], cfg: WardConfig):
+                   val_fraction: float, seed: int, ensemble: bool,
+                   params_override: Optional[dict], cfg: WardConfig):
     splitter = GroupShuffleSplit(n_splits=1, test_size=val_fraction, random_state=seed)
     train_idx, val_idx = next(splitter.split(df, df[target_col], groups=df[group_col]))
     tr_df = df.iloc[train_idx].reset_index(drop=True)
@@ -498,12 +540,12 @@ def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
     oof_mats = _compute_oof_priors(tr_df, target_col, group_col, n_splits=5)
     val_mats = _apply_spatial_priors(va_df, priors)
 
-    X_tr = build_candidate_table(tr_df, oof_mats, live_only=live_only, cfg=cfg)
+    X_tr = build_candidate_table(tr_df, oof_mats, cfg=cfg)
     y_tr = (np.tile(np.arange(N_CELLS), len(tr_df))
             == np.repeat(tr_df[target_col].to_numpy(np.int64), N_CELLS)).astype(np.float32)
     g_tr = np.repeat(np.arange(len(tr_df), dtype=np.int32), N_CELLS)
 
-    X_va = build_candidate_table(va_df, val_mats, live_only=live_only, cfg=cfg)
+    X_va = build_candidate_table(va_df, val_mats, cfg=cfg)
     y_va = (np.tile(np.arange(N_CELLS), len(va_df))
             == np.repeat(va_df[target_col].to_numpy(np.int64), N_CELLS)).astype(np.float32)
     g_va = np.repeat(np.arange(len(va_df), dtype=np.int32), N_CELLS)
@@ -511,8 +553,7 @@ def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
     train_pool = Pool(X_tr, y_tr, group_id=g_tr)
     val_pool = Pool(X_va, y_va, group_id=g_va)
 
-    excluded = set(REPLAY_ONLY_FEATURES) if live_only else set()
-    feature_cols = [c for c in FEATURE_COLS if c in df.columns and c not in excluded]
+    feature_cols = [c for c in FEATURE_COLS if c in df.columns]
 
     if ensemble:
         models = []
@@ -530,9 +571,9 @@ def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
             "feature_cols": feature_cols,
             "candidate_cols": list(X_tr.columns),
             "cat_cols": [],
-            "live_only": live_only,
             "present_cells": list(range(N_CELLS)),
             "best_iteration": model.get_best_iteration(),
+            "top_features": _top_feature_importances(model, list(X_tr.columns)),
             "priors": priors,
         }
         return model, meta
@@ -545,9 +586,9 @@ def _train_spatial(df: pd.DataFrame, target_col: str, group_col: str,
         "feature_cols": feature_cols,
         "candidate_cols": list(X_tr.columns),
         "cat_cols": [],
-        "live_only": live_only,
         "present_cells": list(range(N_CELLS)),
         "best_iteration": int(model.get_best_iteration()),
+        "top_features": _top_feature_importances(model, list(X_tr.columns)),
         "priors": priors,
     }
     return model, meta
@@ -558,24 +599,18 @@ def train_ward_classifier(df: pd.DataFrame,
                           group_col: str = "match_id",
                           val_fraction: float = 0.2,
                           seed: int = 2026,
-                          live_only: bool = False,
                           model_type: str = "spatial",
                           ensemble: bool = False,
                           params_override: Optional[dict] = None,
                           cfg: WardConfig = DEFAULT_CONFIG):
-    """Сплит ПО МАТЧАМ (не по строкам!) + обучение spatial или multiclass модели.
-
-    При live_only=True исключаются replay-only признаки (покупки вардов врага),
-    чтобы модель была переносима на live-данные.
-    """
+    """Сплит ПО МАТЧАМ (не по строкам!) + обучение spatial или multiclass модели."""
     if model_type == "spatial":
         return _train_spatial(df, target_col, group_col, val_fraction, seed,
-                              live_only, ensemble, params_override, cfg)
+                              ensemble, params_override, cfg)
     if ensemble:
         raise ValueError("ensemble=True поддерживается только для model_type='spatial'")
 
-    excluded = set(REPLAY_ONLY_FEATURES) if live_only else set()
-    feature_cols = [c for c in FEATURE_COLS if c in df.columns and c not in excluded]
+    feature_cols = [c for c in FEATURE_COLS if c in df.columns]
     cat_cols = [c for c in CAT_FEATURES if c in feature_cols]
     X = df[feature_cols]
     y = df[target_col].astype(int)
@@ -614,7 +649,6 @@ def train_ward_classifier(df: pd.DataFrame,
         "model_type": "multiclass",
         "feature_cols": feature_cols,
         "cat_cols": cat_cols,
-        "live_only": live_only,
         "present_cells": present.tolist(),
         "best_iteration": int(model.get_best_iteration()),
     }
@@ -668,9 +702,8 @@ def predict_proba_matrix(model, df: pd.DataFrame,
         classes = np.arange(N_CELLS, dtype=np.int64)
         if len(rows) == 0:
             return np.empty((0, N_CELLS), dtype=np.float64), classes
-        live_only = bool(meta.get("live_only", False))
         X_cand = build_candidate_table(rows, _apply_spatial_priors(rows, meta["priors"]),
-                                       live_only=live_only, cfg=cfg)
+                                       cfg=cfg)
         cand_cols = meta.get("candidate_cols")
         if cand_cols:
             X_cand = X_cand[cand_cols]
@@ -737,11 +770,15 @@ def evaluate_quality(model, df: pd.DataFrame,
     metrics: Dict[str, object] = _subset_metrics(
         top_labels, yt, freq_order, ks, k_max, lx, ly, cfg)
 
-    # NLL по истинному классу (калибровка вероятностей)
+    # NLL, Brier score и ECE по истинному классу (калибровка вероятностей)
     class_to_pos = {int(c): i for i, c in enumerate(classes)}
     pos_idx = np.array([class_to_pos[int(c)] for c in yt])
     p_true = np.clip(proba[np.arange(len(yt)), pos_idx], 1e-9, 1.0)
     metrics["nll"] = float(-np.log(p_true).mean())
+    onehot = np.zeros_like(proba)
+    onehot[np.arange(len(yt)), pos_idx] = 1.0
+    metrics["brier"] = float(np.sum((proba - onehot) ** 2, axis=1).mean())
+    metrics["ece"] = _expected_calibration_error(proba, pos_idx)
 
     if "game_time" in val_rows.columns:
         gt = val_rows["game_time"].to_numpy(np.float64)
