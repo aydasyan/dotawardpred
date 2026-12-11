@@ -4,5 +4,7 @@ scipy>=1.10
 scikit-learn>=1.3
 catboost>=1.2
 orjson>=3.9
+# опционально: графики для отчёта (report.py)
+matplotlib>=3.7
 # опционально: парсинг реплеев .dem/.json через wardpred/gem_loader.py
 gem-dota>=0.14

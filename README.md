@@ -38,7 +38,8 @@ cache_parse.py  — пакетный парсинг .dem -> .json.gz кэш
 experiments.py  — A/B-матрица (multiclass + Spatial + --baselines + --cv 5 + --folds) на базе per-match кэша
 analyze_errors.py — post-hoc разбор ошибок (spatial/ensemble/multiclass, --model/--meta)
 report.py       — автогенерация аналитического отчёта (8 графиков PNG, TreeSHAP, Ablation, Data Scaling, 3-way split)
-reports/        — сгенерированные графики (01_learning_curves.png .. 08_sample_heatmaps.png), report_summary.md, report_metrics.json
+build_note.py   — генерация пояснительной записки (.md, .docx, .pdf) на базе report_metrics.json и графиков
+reports/        — сгенерированные графики (01_learning_curves.png .. 08_sample_heatmaps.png), report_summary.md, report_metrics.json, explanatory_note.md и Пояснительная_записка_DotaWardPrediction.{docx,pdf}
 extract_buildings.py — entity-экстрактор позиций башен/рошана/мучителей из .dem
 probe_fog.py    — валидация видимости (доля тумана, день/ночь)
 check_gem_adapter.py — сквозная проверка адаптера на реальном реплее
@@ -291,6 +292,11 @@ heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумм�
 - [07_error_analysis.png](reports/07_error_analysis.png) — разбор ошибок по фазам игры и `time_unseen`;
 - [08_sample_heatmaps.png](reports/08_sample_heatmaps.png) — примеры предсказанных тепловых карт 8×8 на тестовой выборке.
 
+Полная пояснительная записка (генерация через `.venv\Scripts\python.exe -X utf8 build_note.py`):
+- [reports/explanatory_note.md](reports/explanatory_note.md) — текст в Markdown + LaTeX;
+- [reports/Пояснительная_записка_DotaWardPrediction.docx](reports/Пояснительная_записка_DotaWardPrediction.docx) — оформленный Word-документ с титульным листом, формулами, таблицами и графиками;
+- [reports/Пояснительная_записка_DotaWardPrediction.pdf](reports/Пояснительная_записка_DotaWardPrediction.pdf) — PDF-версия записки (экспорт из Word).
+
 ### Предыдущий замер: 98 про-матчей (patch 7.42) — прогресс 7-минутного контекста и ускорения обучения
 
 На одних и тех же **98 реальных про-матчах** (3 843 снэпшота, val **n = 781**, `GroupShuffleSplit(seed=2026)`, карта `±8200`):
@@ -392,6 +398,7 @@ heatmap = predict_heatmap(model, snap, meta=meta)  # массив 8x8, сумм�
 - ~~Сбор кампании 7.41f и финальный ретрейн~~ — добавлен `--source explorer` SQL в `collect_dataset.py`, собраны **423/450 матчей** (14 562 снэпшота) ranked All Draft Divine 5–6k MMR; переобучен финальный `SpatialWardEnsemble` (`iterations=2000`): на 5-fold CV **Top-1 0.405±0.011**, **Top-3 0.652±0.012**, **Top-5 0.750**, **Near 0.733**, **NLL 1.998**, **ECE 0.0213**.
 - ~~Сравнение простых моделей, калибровка и важность признаков~~ — добавлены `--baselines` в `experiments.py` (`prior_trans` 0.286, `LogisticRegression` 0.330, `DecisionTree` 0.337, `HistGradientBoosting` 0.386, `MLP (64,32)` 0.362 против `Spatial Ensemble3` 0.398), метрики калибровки (`brier`, `ece`) и сохранение `top_features` в метаданных модели.
 - ~~Аналитический отчёт, ранжирующие метрики, 3-way split, TreeSHAP и Ablation~~ — добавлены `MRR` (`0.559` на CV), `NDCG@3/5` (`0.589` на CV), `mean_cheb_err`/`mean_dist_units`, честный 3-частный split `70/15/15` (`Untouched Test Top-1 0.403, ECE 0.0141`), `eval_curves` в метаданных, нейросетевой baseline `MLP (64,32)`, автоматический генератор отчёта `report.py` (`reports/report_summary.md` + 8 PNG-графиков: кривые обучения, сравнение 10 моделей, калибровка, TreeSHAP, Ablation Study, Data Scaling 50→338 матчей, ошибки, примеры тепловых карт), а также экспериментально проверены и отклонены гипотезы разреженных иерархических OOF-приоров (76 фич) и коллинеарных относительных LTR-признаков (67 фич).
+- ~~Пояснительная записка к проекту~~ — создан генератор `build_note.py`, собирающий академическую пояснительную записку ([explanatory_note.md](reports/explanatory_note.md), [Пояснительная_записка_DotaWardPrediction.docx](reports/Пояснительная_записка_DotaWardPrediction.docx) и [Пояснительная_записка_DotaWardPrediction.pdf](reports/Пояснительная_записка_DotaWardPrediction.pdf)) с титульным листом, математической постановкой задачи, описанием модулей и всеми экспериментальными графиками/таблицами; в `requirements.txt` задокументирована опциональная зависимость `matplotlib>=3.7`.
 
 Что можно развивать дальше:
 
